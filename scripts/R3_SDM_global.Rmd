@@ -1,0 +1,3207 @@
+---
+title: "Aim2_SDM"
+author: "Annemarie"
+date: "2026-07-02"
+output: html_document
+---
+
+
+
+# 1) Setup 
+## Load libraries
+
+```{r}
+library(terra)
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(biomod2)
+library(pROC)
+library(viridis)
+library(tidyterra)
+library(ggspatial)
+library(tibble)
+library(ecospat)
+library(stringr)
+library(patchwork)
+library(ENMeval)
+library(readr)
+library(purrr)
+
+# Resolver conflictos comunes
+conflicted::conflicts_prefer(
+  terra::extract,
+  dplyr::filter,
+  dplyr::select,
+  base::intersect
+)
+
+
+set.seed(42)
+
+#dir.create("../Data/predictors", showWarnings = FALSE, recursive = TRUE)
+```
+
+## Load data
+for manuscript figure and table
+
+```{r}
+getwd()
+
+# for house sparrow
+sp_dir <- "SDM_global/SDM_models/House_sparrow/House.sparrow"
+
+model_file <- list.files(
+  sp_dir,
+  pattern = "House_sparrow\\.models\\.out$",
+  full.names = TRUE
+)
+
+model_file
+file.info(model_file)
+
+readBin(model_file, what = "raw", n = 8)
+
+modelOut <- readRDS(model_file)
+
+modelOut <- new.env()
+load(model_file, envir = modelOut)
+
+ls(modelOut)
+
+modelOut <- get(ls(modelOut)[1], envir = modelOut)
+
+ensemble_file <- list.files(
+  sp_dir,
+  pattern = "House_sparrow\\.ensemble\\.models\\.out$",
+  full.names = TRUE
+)
+
+ensemble_file
+file.info(ensemble_file)
+
+
+ensembleOut_env <- new.env()
+load(ensemble_file, envir = ensembleOut_env)
+
+ls(ensembleOut_env)
+
+ensembleOut <- get(ls(ensembleOut_env)[1], envir = ensembleOut_env)
+
+class(ensembleOut)
+get_built_models(ensembleOut)
+```
+
+
+
+## Environmental layers
+
+### load predictors 
+masked to global land mask 
+(no Chile), so that it excludes oceans and big lakes.
+
+```{r}
+predictors_masked <- rast("../Data/predictors/predictors_global_land_noChile.tif")
+
+## Confirm alignment with the original predictors if needed
+# compareGeom(
+#   predictors_masked,
+#   predictors,
+#   stopOnError = TRUE
+# )
+
+#predictors <- predictors_masked
+
+names(predictors_masked)
+plot(predictors_masked[[1]])
+
+cat("Layers:", nlyr(predictors_masked), "\n")
+cat("Resolution:", res(predictors_masked), "\n")
+cat("CRS:", crs(predictors_masked, describe = TRUE)$code, "\n")
+```
+
+```{r predictors masked to chile}
+  env_chile <- rast("../Data/predictors/predictors_Chile.tif")
+```
+
+
+### Global mask
+
+```{r}
+global_land_mask <- rast("../Data/masks/global_land_mask_noChile.tif")
+
+## Check that it imported correctly
+global_land_mask
+names(global_land_mask)
+crs(global_land_mask)
+ext(global_land_mask)
+res(global_land_mask)
+
+plot(global_land_mask)
+
+compareGeom(
+  global_land_mask,
+  predictors[[1]],
+  stopOnError = TRUE
+)
+
+## Number of land cells
+global(global_land_mask, "sum", na.rm = TRUE)
+
+## Frequency of values
+freq(global_land_mask)
+
+## Extent and resolution
+ext(global_land_mask)
+res(global_land_mask)
+crs(global_land_mask)
+
+plot(global_land_mask, main = "Mask + global occurrences")
+plot(vect(global_occ), add = TRUE, col = "red", pch = 20)
+```
+
+###load variables
+```{r}
+clim_current <- terra::rast("../Data/predictors/climate.tif")
+file.info("../Data/predictors/climate.tif")
+## File metadata
+# clim_current
+# nlyr(clim_current)
+# names(clim_current)
+# crs(clim_current)
+# ext(clim_current)
+# res(clim_current)
+
+## Valid cells per layer
+#global(!is.na(clim_current), "sum", na.rm = TRUE)
+
+## Value ranges per layer
+#global(clim_current, "min", na.rm = TRUE)
+#global(clim_current, "max", na.rm = TRUE)
+
+## Plot every layer
+#plot(clim_current, colNA = "lightblue", legend = FALSE)
+
+# clim_current
+# terra::hasValues(clim_current)
+# terra::hasMinMax(clim_current)
+# terra::minmax(clim_current, compute = TRUE)
+clim_chile<- terra::rast("../Data/predictors/climate_chile.tif")
+
+ghf <- terra::rast("../Data/predictors/hfp_aligned.tif")
+#names(ghf)
+#nlyr(ghf)
+#plot(ghf, colNA = "lightblue")
+#global(ghf, "sum", na.rm = TRUE)
+ghf_chile <- terra::rast("../Data/predictors/ghf_chile.tif")
+
+#ndvi <- terra::rast("../Data/predictors/ndvi_aligned.tif") # is the same as ndvi_chile
+#ndvi_chile <- terra::rast("../Data/predictors/ndvi_chile.tif")
+
+grass <- terra::rast("../Data/predictors/grass_aligned.tif")
+#plot(grass, colNA = "lightblue")
+grass_chile <- terra::rast("../Data/predictors/grass_chile.tif")
+
+# crops <- terra::rast("../Data/predictors/crops_aligned.tif")
+# crops_chile <- terra::rast("../Data/predictors/crops_chile.tif")
+# 
+# water <- terra::rast("../Data/predictors/water_aligned.tif")
+# water_chile <- terra::rast("../Data/predictors/water_chile.tif")
+# 
+# built <- terra::rast("../Data/predictors/built_aligned.tif")
+# built_chile <- terra::rast("../Data/predictors/built_chile.tif")
+```
+
+
+
+
+
+### Global environment land stack
+
+```{r}
+compareGeom(
+  ghf,
+  clim_current,
+  stopOnError = TRUE
+)
+
+```
+
+
+```{r}
+predictors <- c(
+  clim_current,
+  ghf,
+  grass
+)
+
+names(predictors) 
+
+## Mask all layers to land
+predictors <- mask(
+  predictors,
+  ghf
+)
+
+## Check
+plot(
+  predictors[[1]],
+  main = "Climate masked to global land",
+  colNA = "lightblue",
+  legend = FALSE
+)
+
+global(!is.na(predictors), "sum", na.rm = TRUE)
+
+  
+cat("Layers:", nlyr(predictors), "\n")
+cat("Resolution:", res(predictors), "\n")
+cat("CRS:", crs(predictors, describe = TRUE)$code, "\n")
+
+
+```
+
+```{r}
+## ------------------------------------------------------------
+## 1. Mask predictors to global land, excluding Chile
+## ------------------------------------------------------------
+
+## Exclude Chile: cells inside Chile become NA
+predictors_masked <- mask(
+  predictors,
+  chile_v_4326,
+  inverse = TRUE
+)
+
+## Check
+plot(
+  predictors_masked[[1]],
+  main = "Global land predictors, Chile excluded",
+  colNA = "lightblue",
+  legend = FALSE
+)
+
+global(!is.na(predictors_masked[[1]]), "sum", na.rm = TRUE)
+
+writeRaster(
+  predictors_masked,
+  filename = "../Data/predictors/predictors_global_land_noChile.tif",
+  overwrite = TRUE,
+  gdal = c("COMPRESS=DEFLATE")
+)
+```
+
+
+## Map (mainland Chile)
+
+```{r}
+mainland_sf <- sf::st_read(
+  "../Data/maps_Chile/chile_without_remote_islands.gpkg",
+  layer = "chile_without_remote_islands",
+  quiet = TRUE
+)
+
+chile_v <- vect(mainland_sf)
+chile_v_4326 <- project(chile_v, crs(predictors_masked))
+
+stopifnot(
+  inherits(mainland_sf, "sf"),
+  all(sf::st_is_valid(mainland_sf)),
+  !is.na(sf::st_crs(mainland_sf))
+)
+
+#plot(sf::st_geometry(mainland_sf))
+#plot(mainland_sf, col = "grey85", border = "grey40")
+
+```
+
+```{r}
+# chile <- st_read("R_SDM/shapefiles/mainland_chile.shp", quiet = TRUE) |>
+#   st_make_valid()
+# chile_v <- vect(chile)
+```
+
+
+## Chile environment stack
+
+chile projection environment
+
+```{r}
+env_chile <- crop(
+  predictors,
+  chile_v_4326
+)
+
+env_chile <- mask(
+  env_chile,
+  chile_v_4326
+)
+
+names(env_chile)
+
+
+writeRaster(
+  env_chile,
+  filename = "../Data/predictors/predictors_Chile.tif",
+  overwrite = TRUE,
+  gdal = c("COMPRESS=DEFLATE")
+)
+```
+
+
+
+
+
+
+## Occurrence data
+```{r}
+occs_filt <- read.csv("data/occurrences_filtered_final.csv" ) 
+
+occs_filt7species <- occs_filt |> 
+  dplyr::filter(species!="Shiny cowbird")
+
+sci_species <- unique(occs_filt7species$scientific_name)
+species <- unique(occs_filt7species$species)
+
+sci_species
+species
+```
+test/train
+```{r}
+ occs_filt7species |> 
+  group_by(species, type) |> 
+  tally()
+```
+
+
+
+## set X species
+
+### species and folders
+
+```{r}
+getwd()
+species
+
+sci_id <- "Molothrus_rufoaxillaris" 
+
+sp  <- "House sparrow"
+#species_id <- "Ring-necked_pheasant"
+species_id <- gsub("[^A-Za-z0-9]+", "_", sp)
+species_model <- gsub("[^A-Za-z0-9]+", ".", sp) 
+
+pa_dir <- "pseudo-absences"
+
+in_dir <- file.path("SDM_global", "SDM_input", sp)
+dir.create(in_dir, recursive = TRUE, showWarnings = FALSE)
+
+output_dir <- file.path("SDM_global", "SDM_output", sp)
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+sdm_dir <- "SDM_global"
+dir.create(sdm_dir, recursive = TRUE, showWarnings = FALSE)
+
+#BIOMOD2 should start writing here:
+biomod_dir <- file.path("SDM_global", "SDM_models")
+# not neccesary as biomod automatically creates it:
+# model_dir <- file.path("SDM_global", "SDM_models", species_id)
+# dir.create(model_dir, recursive = TRUE, showWarnings = FALSE)
+```
+species  (sp above)
+"Rock pigeon"          # done 15 Oct
+"California quail"     # done 15 Oct
+"Ring-necked pheasant" # done 16 oct
+"House sparrow"        # done 16 Oct
+"Muscovy duck"         # done 16 Oct
+"Monk parakeet"        # done 16 Oct
+"Screaming cowbird"    # done 16 Oct
+"Shiny cowbird"        #exclude
+
+
+
+### figure lists
+```{r}
+# plot_suit_list <- list()
+# plot_occ_list <- list()
+# plot_bin_list <- list()
+# plot_cv_list <- list()
+# plots_rc <- list()
+```
+
+
+
+### occurrences
+```{r}
+
+occs_filt7species |>
+  filter(species == sp, status != "invaded_chile") |> 
+    distinct(lon, lat, .keep_all = TRUE) |> 
+  count(status)
+
+global_occ <- occs_filt7species |>
+  filter(species == sp, status != "invaded_chile") |>
+    distinct(lon, lat, .keep_all = TRUE)  
+  # dplyr::group_by(status) |>
+  # dplyr::slice_sample(n = 2500) |>
+  # dplyr::ungroup()
+
+unique(global_occ$country)
+unique(global_occ$species)
+nrow(global_occ)
+table(global_occ$status)
+
+chile_occ <- occs_filt7species |>
+  filter(species == sp, status == "invaded_chile") |>
+  distinct(lon, lat, .keep_all = TRUE)
+unique(chile_occ$country)
+unique(chile_occ$species)
+nrow(chile_occ)
+
+stopifnot(all(c("lon", "lat") %in% names(global_occ)))
+stopifnot(all(c("lon", "lat") %in% names(chile_occ)))
+
+global_sf <- st_as_sf(global_occ, coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+chile_sf  <- st_as_sf(chile_occ,  coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+
+
+```
+
+
+
+
+### Biomod input table
+####presences and PA
+
+```{r}
+# ---------------------------------------------------------------
+# Import occurrence / pseudo-absence table
+# ---------------------------------------------------------------
+biomod_input <- read.csv(
+  file.path(pa_dir, paste0("biomod_input_", sci_id, ".csv"))
+)
+
+stopifnot(
+  all(c("species", "split", "resp", "lon", "lat") %in% names(biomod_input)),
+  all(biomod_input$resp %in% c(0, 1)),
+  all(biomod_input$split %in% c("train", "test"))
+)
+
+train_input <- biomod_input[biomod_input$split == "train", ]
+eval_input  <- biomod_input[biomod_input$split == "test",  ]
+
+table(train_input$resp)
+table(eval_input$resp)
+table(biomod_input$split, biomod_input$resp)
+
+sum(train_input$resp == 0)
+sum(train_input$resp == 1)
+```
+
+```{r}
+# ---------------------------------------------------------------
+# Calibration data: Training presences + user-defined pseudo-absences
+# ---------------------------------------------------------------
+train_pts <- terra::vect(
+  train_input,
+  geom = c("lon", "lat"),
+  crs = crs(predictors_masked)
+)
+
+train_pred <- terra::extract(
+  predictors_masked,
+  train_pts
+)[, -1, drop = FALSE]
+
+mod_df <- data.frame(
+  resp = train_input$resp,
+  lon  = train_input$lon,
+  lat  = train_input$lat,
+  train_pred
+)
+
+pred_names <- setdiff(names(mod_df), c("resp", "lon", "lat"))
+
+mod_df$resp <- ifelse(mod_df$resp == 1, 1, NA)
+#Remove records with missing environmental predictors only
+mod_df <- mod_df[stats::complete.cases(mod_df[, pred_names, drop = FALSE]), ]
+
+# Build the user-defined PA table AFTER complete-case filtering
+pa_table <- data.frame(
+  PA1 = rep(TRUE, nrow(mod_df))
+)
+
+stopifnot(
+  nrow(pa_table) == nrow(mod_df),
+  all(pa_table$PA1)
+)
+
+## Number of selected rows in PA dataset 1
+sum(pa_table$PA1)
+
+## Number of presences
+sum(mod_df$resp == 1, na.rm = TRUE)
+
+## Number of pseudo-absences
+sum(is.na(mod_df$resp))
+
+## These should match
+sum(pa_table$PA1) ==
+  sum(mod_df$resp == 1, na.rm = TRUE) + sum(is.na(mod_df$resp))
+
+## Check number of presences
+sum((mod_df$resp == 1), na.rm = TRUE)
+
+## Check whether every presence is retained in PA1
+all(pa_table$PA1[(mod_df$resp == 1)], na.rm = TRUE)
+
+## No true absences should be present if you supplied presence-only data
+sum(mod_df$resp == 0, na.rm = TRUE)
+
+table(
+  response = mod_df$resp,
+  selected_PA1 = pa_table$PA1,
+  useNA = "ifany"
+)
+```
+
+
+```{r}
+# ---------------------------------------------------------------
+# Independent evaluation data: test presences + test PAs
+# ---------------------------------------------------------------
+eval_pts <- terra::vect(
+  eval_input,
+  geom = c("lon", "lat"),
+  crs = crs(predictors_masked)
+)
+
+eval_pred <- terra::extract(
+  predictors_masked,
+  eval_pts
+)[, -1, drop = FALSE]
+
+eval_df <- data.frame(
+  resp = eval_input$resp,       # 1 = evaluation presence; 0 = evaluation PA
+  lon  = eval_input$lon,
+  lat  = eval_input$lat,
+  eval_pred
+)
+
+# Remove evaluation records with missing environmental data
+eval_df <- eval_df[stats::complete.cases(eval_df), ]
+
+eval_pred_names <- setdiff(names(eval_df), c("resp", "lon", "lat"))
+
+stopifnot(
+  identical(eval_pred_names, pred_names),
+  all(eval_df$resp %in% c(0, 1)),
+  sum(eval_df$resp == 1) > 0,
+  sum(eval_df$resp == 0) > 0
+)
+
+# Calibration data
+sum(!is.na(mod_df$resp) & mod_df$resp == 1)   # training presences
+sum(is.na(mod_df$resp))                        # training pseudo-absences
+#sum(myBiomodData@PA.table[[1]])                # should match training PAs
+
+# Evaluation data
+table(eval_df$resp)
+```
+
+
+#### full dataset
+```{r}
+# biomod_input <- read.csv(file.path(pa_dir, paste0("biomod_input_", sci_id, ".csv")))
+# table(biomod_input$resp)
+# 
+# stopifnot(all(c("resp", "lon", "lat") %in% names(biomod_input)))
+# stopifnot(all(biomod_input$resp %in% c(0, 1)))
+# 
+# pts_v <- terra::vect(biomod_input, 
+#                      geom = c("lon", "lat"), 
+#                      crs = crs(predictors_masked))
+# 
+# pred_vals <- terra::extract(predictors_masked, pts_v)[, -1, drop = FALSE]
+# 
+# mod_df <- data.frame(
+#   resp = biomod_input$resp,
+#   lon  = biomod_input$lon,
+#   lat  = biomod_input$lat,
+#   pred_vals
+# )
+# 
+# mod_df$resp <- ifelse(mod_df$resp == 1, 1, NA)
+# mod_df <- mod_df[stats::complete.cases(mod_df), ]
+# 
+# pred_names <- setdiff(names(mod_df), c("resp", "lon", "lat"))
+# 
+# pa_table <- data.frame(
+#   PA1 = is.na(mod_df$resp)
+# )
+# 
+# stopifnot(all(mod_df$resp %in% c(1, NA)))
+# stopifnot(sum(mod_df$resp == 1, na.rm = TRUE) > 0)
+# stopifnot(sum(is.na(mod_df$resp)) > 0)
+
+```
+
+### Chile time-informed background mask
+
+```{r}
+mask_dir <- "D:/Analyses IEB/Data/background_masks/chile_masks"
+
+mask_files <- list.files(
+  mask_dir,
+  pattern = "_CL_accessible_area_mask\\.tif$",
+  full.names = TRUE
+)
+
+mask_list <- setNames(
+  lapply(mask_files, terra::rast),
+  tools::file_path_sans_ext(basename(mask_files))
+)
+
+mask_name <- paste0(species_id, "_CL_accessible_area_mask")
+#mask_name <- paste0("Ring-necked_pheasant", "_CL_accessible_area_mask")
+
+if (!mask_name %in% names(mask_list)) {
+  warning("No accessible-area mask found for: ", species_id)
+} else {
+  chile_bg_mask <- mask_list[[mask_name]]
+}
+
+plot(chile_bg_mask, main = paste("Chile accessible-area mask:", species_id))
+```
+
+
+## create spatial blocks
+```{r}
+library(blockCV)
+library(sf)
+
+calib_block_df <- mod_df
+calib_block_df$resp_binary <- ifelse(is.na(calib_block_df$resp), 0, 1)
+
+calib_block_sf <- sf::st_as_sf(
+  calib_block_df,
+  coords = c("lon", "lat"),
+  crs = 4326,
+  remove = FALSE
+)
+
+calib_block_proj <- sf::st_transform(calib_block_sf, 6933)
+
+spatial_blocks <- blockCV::cv_spatial(
+  x = calib_block_proj,
+  column = "resp_binary",
+  k = 5,
+  size = 350000,
+  selection = "random",
+  iteration = 50,
+  biomod2 = FALSE,
+  progress = TRUE
+)
+
+names(spatial_blocks)
+head(spatial_blocks$fold_id)
+
+fold_id <- spatial_blocks$folds_ids
+
+stopifnot(length(fold_id) == nrow(mod_df))
+
+
+n_calib <- nrow(mod_df)
+n_runs <- length(spatial_blocks$folds_list)
+
+cv_table <- sapply(
+  spatial_blocks$folds_list,
+  function(fold) {
+    calibration <- rep(TRUE, n_calib)
+    calibration[fold[[2]]] <- FALSE   # fold[[2]] = held-out validation indices
+    calibration
+  }
+)
+
+colnames(cv_table) <- paste0("_PA1_RUN", seq_len(n_runs))
+
+dim(cv_table)
+head(cv_table[, 1:5])
+
+stopifnot(
+  nrow(cv_table) == nrow(mod_df),
+  ncol(cv_table) == length(spatial_blocks$folds_list)
+)
+
+for (k in seq_len(n_runs)) {
+  cat("\n--- Held-out fold:", k, "---\n")
+  
+  print(
+    table(
+      calibration = cv_table[, k],
+      record = ifelse(is.na(mod_df$resp), "PA", "presence")
+    )
+  )
+}
+
+slotNames(myBiomodData)
+str(myBiomodData, max.level = 2)
+
+# Example: if the internal coordinates are in myBiomodData@coord
+biomod_xy <- as.data.frame(myBiomodData@coord)
+names(biomod_xy) <- c("lon", "lat")
+
+# Create a unique coordinate key
+key <- function(x) paste(round(x$lon, 6), round(x$lat, 6), sep = "_")
+
+mod_df$key <- key(mod_df)
+biomod_xy$key <- key(biomod_xy)
+
+stopifnot(!anyDuplicated(mod_df$key))
+stopifnot(!anyDuplicated(biomod_xy$key))
+
+# Reorder the CV table to biomod2's internal row order
+ord <- match(biomod_xy$key, mod_df$key)
+
+stopifnot(!anyNA(ord))
+
+cv_table_ordered <- cv_table[ord, , drop = FALSE]
+rownames(cv_table_ordered) <- NULL
+
+# Confirm that the reordered table still has both classes per run
+table(
+  calibration = cv_table_ordered[, 1],
+  record = ifelse(is.na(mod_df$resp)[ord], "PA", "presence")
+)
+```
+
+```{r}
+run5_calib <- cv_table[, "_PA1_RUN5"]
+
+calib_run5 <- mod_df[run5_calib, ]
+
+sapply(calib_run5[, pred_names, drop = FALSE], function(x) sum(is.na(x)))
+sapply(calib_run5[, pred_names, drop = FALSE], function(x) length(unique(x[!is.na(x)])))
+
+table(calib_run5$resp, useNA = "ifany")
+```
+```{r}
+class(cv_table)
+dim(cv_table)
+colnames(cv_table)
+
+table(
+  calibration = cv_table[, 1],
+  record = ifelse(is.na(mod_df$resp), "PA", "presence")
+)
+
+modelOut
+
+
+nrow(mod_df)
+nrow(pa_table)
+nrow(cv_table)
+
+myBiomodData
+
+slotNames(myBiomodData)
+str(myBiomodData, max.level = 2)
+
+cv_test <- bm_CrossValidation(
+  bm.format = myBiomodData,
+  strategy = "user.defined",
+  user.table = cv_table,
+  do.full.models = FALSE
+)
+
+apply(cv_test, 2, table)
+```
+
+
+
+#2) SDM
+
+## Model setup
+biomods outpath: dir.name / sp.name / modeling.id
+
+```{r}
+## ---------------------------------------------------------------- ##
+## 3. Format global calibration data
+## ---------------------------------------------------------------- ##
+
+myBiomodData <- BIOMOD_FormatingData(
+  resp.name = species_id,
+  
+  # calibration (train) data
+  resp.var = mod_df$resp,             # presencias = 1, pseudoausencias = "NA" instead of 0
+  resp.xy = as.matrix(mod_df[, c("lon", "lat")]),
+  expl.var = mod_df[, pred_names, drop = FALSE],
+  
+  PA.strategy = "user.defined",
+  PA.user.table = pa_table,
+  PA.nb.rep = 1,
+  #PA.nb.rep = 0,                      # <---- IMPORTANTE: NO generar pseudoausencias
+  filter.raster = FALSE,               # TRUE: Only the first data in each cell will be kept
+  dir.name = biomod_dir,
+  
+  # Independent evaluation (test) data
+  eval.resp.var = eval_df$resp,
+  eval.resp.xy = as.matrix(eval_df[, c("lon", "lat")]),
+  eval.expl.var = eval_df[, eval_pred_names, drop = FALSE]
+)
+
+
+## Summary of presences and pseudo-absences
+myBiomodData
+
+## Plot one PA dataset
+plot(myBiomodData)
+
+sum(myBiomodData@PA.table[[1]])
+
+bm_options <- bm_ModelingOptions(
+  data.type = "binary",
+  models = c("GLM", "RF", "MAXNET"),
+  strategy = "bigboss",
+  bm.format = myBiomodData
+)
+```
+
+double checking the line from 'biomodData': Pseudo Absences dataset available ( PA1 ) with  4614 (PA1) pseudo absences
+table(myBiomodData@PA.table[[1]])
+
+FALSE  TRUE 
+ 6979 11593
+ 
+ Treat this line:
+
+text
+1 Pseudo Absences dataset available ( PA1 ) with  4614 (PA1) pseudo absences
+as an inconsistent or buggy summary for user-defined PA tables, not as evidence that pseudo-absences were discarded. Your direct inspection of PA.table[[1]] shows that all 11,593 preselected PAs are retained
+```{r}
+# pa_rows <- is.na(mod_df$resp)
+# 
+# pa_pts <- terra::vect(
+#   mod_df[pa_rows, ],
+#   geom = c("lon", "lat"),
+#   crs = crs(predictors_masked)
+# )
+# 
+# cells <- terra::cellFromXY(predictors_masked[[1]],
+#                            terra::crds(pa_pts))
+# 
+# length(cells)          # should be 11593 before filtering
+# length(unique(cells))  # likely 4614
+# 
+# table(table(cells))
+# 
+# 
+# pres_rows <- !is.na(mod_df$resp) & mod_df$resp == 1
+# pa_rows   <- is.na(mod_df$resp)
+# 
+# all_pts <- terra::vect(
+#   mod_df,
+#   geom = c("lon", "lat"),
+#   crs = crs(predictors_masked)
+# )
+# 
+# all_cells <- terra::cellFromXY(
+#   predictors_masked[[1]],
+#   terra::crds(all_pts)
+# )
+# 
+# pres_cells <- unique(all_cells[pres_rows])
+# pa_cells   <- all_cells[pa_rows]
+# 
+# sum(pa_cells %in% pres_cells)
+# 
+# 
+# nrow(mod_df)
+# sum(is.na(mod_df$resp))
+# nrow(pa_table)
+# colSums(pa_table)
+# 
+# 
+# slotNames(myBiomodData)
+# str(myBiomodData@PA.table, max.level = 2)
+# 
+# pa_tab <- myBiomodData@PA.table[[1]]
+# sum(pa_tab)
+# 
+# pa_candidates <- mod_df[is.na(mod_df$resp), , drop = FALSE]
+# 
+# selected_pa <- pa_candidates[pa_tab, , drop = FALSE]
+# 
+# nrow(selected_pa)
+# head(selected_pa[, c("lon", "lat")])
+# 
+# nrow(mod_df)
+# sum(is.na(mod_df$resp))
+# 
+# nrow(pa_table)
+# colSums(pa_table)
+# 
+# sum(pa_tab)
+# 
+# myBiomodData
+# 
+# sum(myBiomodData@PA.table[[1]])
+# table(myBiomodData@PA.table[[1]])
+# 
+# plot(myBiomodData, PA = "PA1" )
+# 
+# identical(
+#   myBiomodData@PA.table[[1]],
+#   is.na(mod_df$resp)
+# )
+```
+
+```{r}
+# Are all predictors numeric?
+sapply(mod_df[, pred_names, drop = FALSE], class)
+
+# Any remaining NAs, NaNs, infinite values?
+sapply(mod_df[, pred_names, drop = FALSE], function(x) sum(is.na(x)))
+sapply(mod_df[, pred_names, drop = FALSE], function(x) sum(is.nan(x)))
+sapply(mod_df[, pred_names, drop = FALSE], function(x) sum(is.infinite(x)))
+
+# Any zero-variance / constant predictors?
+sapply(mod_df[, pred_names, drop = FALSE], function(x) length(unique(x[!is.na(x)])))
+```
+
+
+## Modelling framework
+
+```{r}
+## ---------------------------------------------------------------- ##
+## 4. Fit global models
+## ---------------------------------------------------------------- ##
+
+
+modelOut<- BIOMOD_Modeling(  
+  bm.format = myBiomodData,
+  modeling.id = "AllModels", # instead of species_id (did use that for pigeon, quail, pheasant, and sparrow)
+  models = c("GLM",  "RF", "MAXNET"),
+  
+  CV.strategy = "random",
+  CV.nb.rep = 10,           # number of cross-validation repetitions; with large sample size increased from 5 to 10
+  CV.perc = 0.80,           # 80% training (calibration) vs 20% testing (validation)
+  CV.do.full.models = TRUE,
+  #CV.strategy = "user.defined",
+  #CV.user.table = cv_table,
+
+  
+  OPT.strategy = "bigboss",
+  #OPT.user = myOpt,
+  metric.eval = c("TSS", "AUCroc", "BOYCE"),
+  var.import = 3,
+  nb.cpu = 1,               # Increased CPU cores to run runs in parallel
+  seed.val = 42,
+  do.progress = TRUE
+)
+
+
+# ---------------------------------------------------------------
+# Model evaluation
+# ---------------------------------------------------------------
+evaluation <- get_evaluations(modelOut)
+glimpse(evaluation)
+
+eval_df <- evaluation %>% 
+  dplyr::select(algo, metric.eval, calibration, validation, evaluation) %>%
+  filter(metric.eval %in% c("AUCroc", "TSS"),
+         !is.na(calibration), !is.na(validation), !is.na(evaluation))
+
+# Check which models pass a TSS threshold of 0.7
+#VALIDATION  when no independent data set -> based on cross-validation
+# evaluation when independent data set
+kept_tss_eval <- eval_df %>%
+  dplyr::filter(metric.eval == "TSS", evaluation >= 0.7)
+
+nrow(kept_tss_eval)
+
+kept_tss <- eval_df %>%
+  dplyr::filter(metric.eval == "TSS", validation >= 0.6)
+
+# Check which models pass an AUCroc threshold of 0.7
+kept_auc <- eval_df %>%
+  dplyr::filter(metric.eval == "AUCroc", validation >= 0.6)
+
+# See whether anything would be kept
+nrow(kept_tss)
+nrow(kept_auc)
+
+
+# Independent evaluation performance: test presences + test PAs
+evaluation_results <- evaluation |>
+  dplyr::filter(metric.eval %in% c("TSS", "AUCroc", "BOYCE")) |>
+  dplyr::group_by(algo, metric.eval) |>
+  dplyr::summarise(
+    mean_evaluation = mean(evaluation, na.rm = TRUE),
+    sd_evaluation = sd(evaluation, na.rm = TRUE),
+    n_evaluation = sum(!is.na(evaluation)),
+    .groups = "drop"
+  )
+
+evaluation_results
+
+validation_results <- evaluation |>
+  dplyr::filter(run != "allRun") |>
+  dplyr::group_by(algo, metric.eval) |>
+  dplyr::summarise(
+    mean_validation = mean(validation, na.rm = TRUE),
+    sd_validation = sd(validation, na.rm = TRUE),
+    n_runs = sum(!is.na(validation)),
+    .groups = "drop"
+  )
+
+validation_results
+
+write.csv(
+  validation_results,
+  file.path(output_dir, "validation_results.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  evaluation_results,
+  file.path(output_dir, "evaluation_results.csv"),
+  row.names = FALSE
+)
+```
+calibration: performance on training data
+validation: performance cross-validation
+evaluation: performance on independent test data
+
+| Setting       | Data used to filter/weight models                             | Best practice                                                                            |
+| ------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| "evaluation"  | Your separate, independent evaluation occurrences/environment | Best only if those data are spatially and temporally independent of calibration data     |
+| "validation"  | Cross-validation held-out data from each PA dataset/run       | Recommended default when you have cross-validation but no independent evaluation dataset |
+| "calibration" | Data used to fit the models                                   | Avoid for model selection; it rewards overfitting                                        |
+
+```{r}
+
+## ---------------------------------------------------------------- ##
+## 5. Ensemble model
+## ---------------------------------------------------------------- ##
+
+ensembleOut <- BIOMOD_EnsembleModeling(
+  bm.mod = modelOut,
+  models.chosen = "all",
+  em.by = "all",
+  em.algo = c("EMmean", "EMwmean", "EMcv"),
+  metric.select = c("TSS"),
+  metric.select.thresh = c(TSS = 0.6),
+  metric.select.dataset = "evaluation",
+  metric.eval = c("TSS", "AUCroc", "BOYCE"),
+  var.import = 3,
+  EMci.alpha = 0.05,
+  EMwmean.decay = "proportional",
+  nb.cpu = 4,
+  seed.val = 42,
+  do.progress = TRUE
+)
+
+## ---------------------------------------------------------------- ##
+## 6. Project global ensemble to Chile
+## ---------------------------------------------------------------- ##
+#Project individual cross-validation models to Chile
+proj_chile <- BIOMOD_Projection(
+  bm.mod = modelOut,
+  new.env = env_chile,
+  proj.name = "CL",
+  selected.models = "all",
+  binary.meth = "TSS",
+  compress = FALSE,
+  build.clamping.mask = FALSE,
+  overwrite = TRUE,
+  output.format = ".tif",
+  bin.output = TRUE,
+  do.stack = FALSE,
+  #on_0_1000 = FALSE,
+  keep.in.memory = FALSE
+)
+
+#Project the ensemble models to Chile
+ens_proj <- BIOMOD_EnsembleForecasting(
+  bm.em = ensembleOut,
+  bm.proj = proj_chile,
+  compress = FALSE,
+  overwrite = TRUE,
+  build.clamping.mask = TRUE,
+  do.stack = TRUE,
+  #on_0_1000 = FALSE,
+  output.format = ".tif"
+)
+
+## Extract the continuous ensemble suitability surface
+
+pred_chile <- get_predictions(ens_proj)
+
+## If needed, inspect what was returned:
+plot(pred_chile)
+names(pred_chile)
+```
+
+•  Primary suitability: EMwmeanByTSS from em.by = "all".
+•  Primary uncertainty: EMcvByTSS from em.by = "all"; high values indicate locations where retained algorithms, PA datasets, and runs disagree strongly after accounting for the mean prediction.pmc.ncbi.nlm.nih+1
+•  Sensitivity analysis: em.by = "PA+run", project each PA/run ensemble, then calculate the mean and SD across projections. Report this as uncertainty due to pseudo-absence selection and cross-validation partitioning
+
+Use em.by = "all" + EMwmeanByTSS + EMcvByTSS for the main manuscript analysis. It gives one consensus prediction and a direct, spatially explicit measure of disagreement among all retained models.This is cleaner than averaging EMmean and EMwmean, because those are two alternative summaries of the same retained model set rather than independent ensemble replicates
+
+Use em.by = "PA+run" mean/SD as a supplementary sensitivity analysis, not as the primary uncertainty metric, unless PA-selection uncertainty is the central question of your study
+
+| em.by    | Ensembles combine                          | Typical use                      |
+| -------- | ------------------------------------------ | -------------------------------- |
+| "PA+run" | Algorithms within each PA set and CV run   | Assess variability among CV runs |
+| "PA"     | All runs and algorithms within each PA set | One ensemble per PA dataset      |
+| "all"    | All PA sets, runs, and algorithms          | One final ensemble               |
+
+| Approach                                                 | What is averaged                                                                              | What its SD/CV means                                                              | Best use                                                                        |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| em.by = "PA+run" then mean/SD across projected ensembles | One ensemble per PA dataset × cross-validation run; algorithms are already merged within each | Variation caused by background/pseudo-absence selection and data partitioning     | Explicit sensitivity to PA design and cross-validation                          |
+| em.by = "all" with EMcv                                  | All retained individual models—PA datasets, runs, and algorithms—together                     | Relative disagreement among all individual model predictions at each pixel        | General model uncertainty and identification of spatially contested predictions |
+| em.by = "all" with EMmean vs EMwmean                     | All retained models, unweighted versus performance-weighted                                   | Difference reflects sensitivity to the weighting rule, not full model uncertainty | Robustness check only; do not average these two                                 |
+
+## build clamping mask
+
+```{r}
+library(terra)
+
+# If you kept the formatted biomod2 object:
+calib_env <- myBiomodData@data.env.var
+
+# If not, use the original predictor stack/data frame used for modelling:
+# calib_env <- env_global  # or whatever object was passed as expl.var
+
+calib_env <- terra::rast(calib_env)
+
+# Make sure layer names match env_chile exactly
+names(calib_env)
+names(env_chile)
+
+stopifnot(setequal(names(calib_env), names(env_chile)))
+
+# Reorder Chile layers to match calibration layers
+env_chile <- env_chile[[names(calib_env)]]
+
+calib_min <- terra::global(calib_env, "min", na.rm = TRUE)[, 1]
+calib_max <- terra::global(calib_env, "max", na.rm = TRUE)[, 1]
+
+calib_ranges <- data.frame(
+  variable = names(calib_env),
+  min = calib_min,
+  max = calib_max
+)
+
+calib_ranges
+
+clamping_count <- terra::app(env_chile, fun = function(x) {
+  out <- rep(NA_real_, length(x))
+  
+  valid <- !is.na(x)
+  
+  if (any(valid)) {
+    below <- x[valid] < calib_min[valid]
+    above <- x[valid] > calib_max[valid]
+    out[valid] <- sum(below | above)
+  }
+  
+  out
+})
+
+names(clamping_count) <- "clamping_mask"
+
+proj_dir <- file.path(
+  modelOut@dir.name,
+  modelOut@sp.name,
+  modelOut@modeling.id,
+  "proj_CHL"
+)
+
+dir.create(proj_dir, recursive = TRUE, showWarnings = FALSE)
+
+clamping_file <- file.path(proj_dir, "Rock.pigeon_CL_clamping_mask.tif")
+
+terra::writeRaster(
+  clamping_count,
+  clamping_file,
+  overwrite = TRUE,
+  datatype = "INT1U"
+)
+
+file.exists(clamping_file)
+
+clamping_class <- terra::classify(
+  clamping_count,
+  rcl = matrix(
+    c(-Inf, 0.5, 0,
+      0.5, 1.5, 1,
+      1.5, 2.5, 2,
+      2.5, Inf, 3),
+    ncol = 3,
+    byrow = TRUE
+  )
+)
+
+names(clamping_class) <- "extrapolation_risk"
+
+terra::plot(clamping_class,
+            main = "Chile extrapolation risk",
+            col = c("grey90", "yellow", "orange", "red"))
+```
+
+
+
+#3) Output
+
+## Extract the ensemble suitability raster
+continuous
+based on em.by="all"
+
+```{r}
+# Define the ensemble projection file path
+ens_file <- file.path(
+  "SDM_global/SDM_models", species_model,
+  "proj_CL",
+  paste0("proj_CL_", species_model, "_ensemble.tif")
+)
+
+if (!file.exists(ens_file)) {
+  stop("Ensemble file not found: ", ens_file)
+}
+
+
+# 1. Load the multi-layer raster (contains all EM methods)
+ens <- rast(ens_file)
+
+names(ens)
+
+suit <- ens[[grep("EMwmeanByTSS", names(ens))]]
+cv   <- ens[[grep("EMcvByTSS", names(ens))]]
+
+plot(suit, main = "TSS-weighted ensemble suitability")
+plot(cv, main = "Relative ensemble uncertainty (CV)")
+
+compareGeom(suit, cv, stopOnError = TRUE)
+
+global(suit, range, na.rm = TRUE)
+global(cv, range, na.rm = TRUE)
+```
+```{r}
+
+fig_dir <- file.path("SDM_global/figures")
+dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Use clear, stable layer names
+names(suit) <- "suitability_EMwmeanByTSS"
+names(cv)   <- "uncertainty_EMcvByTSS"
+
+suit_file <- file.path(
+  fig_dir,
+  paste0(species_id, "_suitability.tif")
+)
+
+cv_file <- file.path(
+  fig_dir,
+  paste0(species_id, "_uncertainty.tif")
+)
+
+writeRaster(
+  suit,
+  filename = suit_file,
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=DEFLATE", "PREDICTOR=3", "TILED=YES"),
+  names = "suitability_EMwmeanByTSS"
+)
+
+writeRaster(
+  cv,
+  filename = cv_file,
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=DEFLATE", "PREDICTOR=3", "TILED=YES"),
+  names = "uncertainty_EMcvByTSS"
+)
+```
+
+
+
+based on em.by=PA+run
+```{r averaged across runs}
+# Define the ensemble projection file path
+ens_file <- file.path(
+  "SDM_global/SDM_models", species_model,
+  "proj_CL",
+  paste0("proj_CL_", species_model, "_ensemble.tif")
+)
+
+if (!file.exists(ens_file)) {
+  stop("Ensemble file not found: ", ens_file)
+}
+
+
+# 1. Load the multi-layer raster (contains all EM methods)
+ensemble_stack <- rast(ens_file)
+
+names(ensemble_stack)
+terra::global(ensemble_stack, range, na.rm = TRUE)
+
+plot(ensemble_stack)
+
+
+# 2. Isolate the specific ensemble method layers (e.g., Weighted Mean by TSS)
+em_method <- "EMwmeanByTSS"
+target_layers <- ensemble_stack[[grep(em_method, names(ensemble_stack))]]
+
+# Calculate the ensemble mean suitability
+mean_suitability <- app(target_layers, mean)
+
+# Calculate uncertainty (standard deviation)
+sd_suitability <- app(target_layers, sd)
+
+# Plot both
+plot(mean_suitability, main = "Mean Habitat Suitability")
+plot(sd_suitability, main = "Model Uncertainty (SD)")
+
+# set raster
+suit_r    <- mean_suitability 
+#ensemble_layer_name <- mean_suitability$layer_name
+
+```
+
+
+
+### binary
+
+```{r}
+# ## Adjust species folder/name to your actual BIOMOD2 output folder
+# species_dir <- file.path(
+#   "SDM_global", "SDM_models", species_model
+# )
+# 
+# species_dir
+# 
+# list.files(species_dir, recursive = TRUE, pattern = "\\.out$")
+# 
+# ensemble_files <- list.files(
+#   species_dir,
+#   pattern = "ensemble\\.models\\.out$",
+#   recursive = TRUE,
+#   full.names = TRUE
+# )
+# 
+# if (length(ensemble_files) != 1) {
+#   stop("Expected one ensemble models.out file.")
+# }
+# 
+# ensemble_file <- ensemble_files[1]
+# 
+# object_name <- load(ensemble_file)
+# ensembleOut <- get(object_name)
+# 
+# ## BIOMOD2 restores the object under the same name as the file,
+# ## so inspect what was loaded
+# ls()
+```
+
+
+```{r}
+evaluation_ens <- get_evaluations(ensembleOut) |> as.data.frame()
+
+tss_cut <- evaluation_ens |>
+  filter(metric.eval == "TSS", 
+         algo== "EMwmean",
+         !is.na(cutoff)) |>
+  pull(cutoff)
+
+global(suit, range, na.rm = TRUE)
+# tss_cut must be inspected before applying either conversion
+if (length(tss_cut) != 1) {
+  stop("Expected one ensemble TSS cutoff; inspect get_evaluations(ensembleOut).")
+}
+
+if (tss_cut <= 1) {
+  # cutoff is on the 0-1 probability scale
+  cutoff_use <- tss_cut * 1000
+} else if (tss_cut <= 1000) {
+  # cutoff is already on BIOMOD2's 0-1000 scale
+  cutoff_use <- tss_cut
+} else {
+  stop("Unexpected cutoff scale: ", tss_cut)
+}
+
+cutoff_use
+
+# 2. Binary raster: 1 suitable, 0 unsuitable, NA outside/missing
+bin_tss <- terra::ifel(suit >= cutoff_use, 1, 0)
+names(bin_tss) <- "suitable"
+
+# 3. Suitable-only mask: 1 suitable, NA otherwise
+suitable_mask <- terra::ifel(suit >= cutoff_use, 1, NA)
+names(suitable_mask) <- "suitable_mask"
+
+output_dir <- file.path("SDM_global", "SDM_output", sp)
+
+# 4. Save both
+writeRaster(
+  bin_tss,
+  file.path(output_dir, paste0(species_model, "_binary_TSS_ensemble_Chile.tif")),
+  overwrite = TRUE,
+  datatype = "INT1U",
+  gdal = c("COMPRESS=DEFLATE", "TILED=YES")
+)
+
+writeRaster(
+  suitable_mask,
+  file.path(output_dir, paste0(species_model, "_suitable_mask_TSS_ensemble_Chile.tif")),
+  overwrite = TRUE,
+  datatype = "INT1U",
+  gdal = c("COMPRESS=DEFLATE", "TILED=YES")
+)
+```
+
+
+Suitable-only raster for mapping:
+1 = suitable
+NA = unsuitable or outside Chile
+used for 
+Mapping suitable habitat.
+Masking other layers.
+Extracting suitable-area values.
+Calculating suitable area, provided you handle NAs correctly.
+
+
+Binary raster for classification and metrics"
+1 = suitable
+0 = unsuitable
+NA = outside the Chile mask or missing suitability
+
+Percentage of Chile suitable.
+Suitable versus unsuitable area.
+Occurrence classification.
+Sensitivity and specificity.
+TSS calculations.
+
+
+
+## Evaluations
+
+```{r External evaluation in Chile}
+## ---------------------------------------------------------------- ##
+## 7. Extract projected suitability at Chilean occurrences
+## ---------------------------------------------------------------- ##
+
+chile_v_occ <- vect(chile_sf)
+
+## Ensure occurrence points have the same CRS as the raster
+chile_v_occ <- project(
+  chile_v_occ,
+  crs(suit)
+)
+
+occ_vals <- terra::extract(
+  suit,
+  chile_v_occ,
+  ID = FALSE
+)[[1]]
+
+## Remove points outside the masked raster or with missing predictions
+occ_vals <- occ_vals[is.finite(occ_vals)]
+
+length(occ_vals)
+summary(occ_vals)
+
+## ---------------------------------------------------------------- ##
+## 8. Generate Chilean background points for AUC and TSS
+## ---------------------------------------------------------------- ##
+
+# Random background across mainland Chile
+## suit_chile is NA outside mainland Chile and over ocean,
+## so sampling with na.rm = TRUE restricts points to Chilean land
+
+set.seed(123)
+
+n_background <- max(
+  10000,
+  10 * length(occ_vals)
+)
+
+bg_pts <- terra::spatSample(
+  chile_bg_mask,  # time-informed mask of Chile (as used in niche analyses)
+  size = n_background,
+  method = "random",
+  as.points = TRUE,
+  na.rm = TRUE,
+  values = FALSE
+)
+
+## exclude background points within 10 km of Chilean occurrences
+buffer_distance_m <- 10000
+
+occ_buffer <- buffer(
+  chile_v_occ,
+  width = buffer_distance_m
+)
+
+bg_keep <- !relate(bg_pts, occ_buffer, "intersects")
+
+bg_pts <- bg_pts[bg_keep, ]
+
+## Extract ensemble suitability at background points
+bg_vals <- terra::extract(
+  suit,
+  bg_pts,
+  ID = FALSE
+)[[1]]
+
+bg_vals <- bg_vals[is.finite(bg_vals)]
+
+length(bg_vals)
+summary(bg_vals)
+
+## ---------------------------------------------------------------- ##
+## 9. AUC
+## ---------------------------------------------------------------- ##
+
+obs <- c(
+  rep(1, length(occ_vals)),
+  rep(0, length(bg_vals))
+)
+
+pred_all <- c(
+  occ_vals,
+  bg_vals
+)
+
+roc_chile <- pROC::roc(
+  response = obs,
+  predictor = pred_all,
+  levels = c(0, 1),
+  direction = "<",
+  quiet = TRUE
+)
+
+auc_chile <- as.numeric(pROC::auc(roc_chile))
+
+auc_chile
+plot(roc_chile)
+
+## ---------------------------------------------------------------- ##
+## 10. Boyce index using Chilean presences only
+## ---------------------------------------------------------------- ##
+#fit_vals <- terra::values(suit, mat = FALSE)
+#fit_vals <- fit_vals[is.finite(fit_vals)]
+
+## ecospat.boyce expects predicted values at presence points
+## and the full prediction raster / prediction values
+set.seed(123)
+
+boyce_chile <- ecospat::ecospat.boyce(
+  fit = suit,
+  obs = occ_vals,
+  nclass = 0,
+  window.w = "default",
+  res = 100,
+  PEplot = FALSE
+)
+
+boyce_chile$F.ratio
+boyce_chile$cor
+
+## ---------------------------------------------------------------- ##
+## 11. TSS at the transferred calibration threshold
+## ---------------------------------------------------------------- ##
+
+## cutoff_use must be derived from the global non-Chile calibration models,
+## not from Chilean evaluation data.
+## If the global cutoff is on a 0-1 scale but suit_chile is 0-1000:
+if (exists("tss_cut") && tss_cut <= 1) {
+  cutoff_use <- tss_cut * 1000
+} else {
+  cutoff_use <- tss_cut
+}
+
+occ_binary <- ifelse(occ_vals >= cutoff_use, 1L, 0L)
+bg_binary  <- ifelse(bg_vals  >= cutoff_use, 1L, 0L)
+
+TP <- sum(occ_binary == 1)
+FN <- sum(occ_binary == 0)
+TN <- sum(bg_binary == 0)
+FP <- sum(bg_binary == 1)
+
+sensitivity_chile <- TP / (TP + FN)
+specificity_chile <- TN / (TN + FP)
+tss_chile_transferred <- sensitivity_chile + specificity_chile - 1
+
+tss_chile_transferred
+sensitivity_chile
+specificity_chile
+
+## ---------------------------------------------------------------- ##
+## 11b. Maximum TSS using Chilean presences and background
+## ---------------------------------------------------------------- ##
+
+thresholds_chile <- seq(
+  min(c(occ_vals, bg_vals), na.rm = TRUE),
+  max(c(occ_vals, bg_vals), na.rm = TRUE),
+  length.out = 200
+)
+
+tss_values_chile <- sapply(thresholds_chile, function(th) {
+  sens <- mean(occ_vals >= th)
+  spec <- mean(bg_vals < th)
+  sens + spec - 1
+})
+
+best_chile <- which.max(tss_values_chile)
+
+threshold_chile_optimised <- thresholds_chile[best_chile]
+tss_chile_optimised <- tss_values_chile[best_chile]
+
+threshold_chile_optimised
+tss_chile_optimised
+
+## ---------------------------------------------------------------- ##
+## 12. Proportion of Chile suitable and records within suitable area
+## ---------------------------------------------------------------- ##
+
+## Binary suitability map using the calibration-derived threshold
+plot(
+  suitable_mask,
+  main = paste("Suitable habitat in Chile, threshold =", round(cutoff_use, 3)),
+  colNA = "lightblue",
+  legend = FALSE
+)
+plot(
+  bin_tss,
+  main = paste("Binary suitability in Chile, threshold =", round(cutoff_use, 3)),
+  colNA = "lightblue",
+  legend = FALSE
+)
+
+## Proportion of mainland Chile classified as suitable
+chile_values <- terra::values(bin_tss, mat = FALSE)
+
+total_cells <- sum(!is.na(chile_values))
+suitable_cells <- sum(chile_values == 1, na.rm = TRUE)
+
+prop_chile_suitable <- suitable_cells / total_cells
+pct_chile_suitable <- 100 * prop_chile_suitable
+
+prop_chile_suitable
+pct_chile_suitable
+
+## Proportion of Chilean records within suitable habitat
+prop_records_suitable <- mean(occ_vals >= cutoff_use)
+pct_records_suitable <- 100 * prop_records_suitable
+
+prop_records_suitable
+pct_records_suitable 
+
+## ---------------------------------------------------------------- ##
+## 13. Table
+## ---------------------------------------------------------------- ##
+
+transfer_summary <- tibble::tibble(
+  species = sp,
+  model = "global_nonChile_projected_to_Chile",
+  n_chile_occurrences = length(occ_vals),
+  n_background = length(bg_vals),
+  auc_chile = auc_chile,
+  boyce_chile = boyce_chile$cor,
+  calibration_threshold = cutoff_use,
+  tss_chile = tss_chile_transferred,
+  sensitivity_chile = sensitivity_chile,
+  specificity_chile = specificity_chile,
+  prop_chile_suitable = prop_chile_suitable,
+  pct_chile_suitable = pct_chile_suitable,
+  prop_records_suitable = prop_records_suitable,
+  pct_records_suitable = pct_records_suitable,
+  thresbunnyhold_chile_optimised = threshold_chile_optimised,
+  tss_chile_optimised = tss_chile_optimised
+)
+
+transfer_summary
+
+write.csv(
+  transfer_summary,
+  file.path(output_dir, "transferability_summary.csv"),
+  row.names = FALSE
+)
+```
+
+##Variable importance
+
+```{r}
+
+class(ensembleOut) # should be BIOMOD.ensemble.models.out
+
+vi_raw <- get_variables_importance(ensembleOut)
+glimpse(vi_raw)
+
+vi_sum <- vi_raw |>
+  as.data.frame() |>
+  filter(algo == "EMwmean") |> 
+  group_by(expl.var) |>
+  summarise(
+    mean_importance = mean(var.imp, na.rm = TRUE),
+    median_importance = median(var.imp, na.rm = TRUE),
+    sd_importance = sd(var.imp, na.rm = TRUE),
+    min_importance = min(var.imp, na.rm = TRUE),
+    max_importance = max(var.imp, na.rm = TRUE),
+    .groups = "drop"
+  ) |> 
+  mutate(
+    species = sp)
+  
+
+write.csv(vi_sum, file.path(output_dir, "variable_importance_summary_v1.csv"), row.names = FALSE)
+
+ggplot(vi_sum, aes(x = expl.var, y = mean_importance)) +
+  geom_pointrange(
+    aes(ymin = min_importance, ymax = max_importance),
+    size = 0.4
+  ) +
+  #facet_wrap(~ species, scales = "free_y") +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "Permutation variable importance\n(mean and range across permutations)"
+  )
+
+
+```
+
+
+
+## Response curves
+
+```{r}
+mods_all <- get_built_models(modelOut)
+
+rc_ind <- bm_PlotResponseCurves(
+  bm.out = modelOut,
+  models.chosen = mods_all,
+  fixed.var = "median",
+  do.bivariate = FALSE,
+  do.plot = FALSE,
+  do.progress = TRUE
+)
+
+rc_ci <- rc_ind$tab |>
+  group_by(expl.name, expl.val) |>
+  summarise(
+    median_prob = median(pred.val, na.rm = TRUE),
+    ci_low = quantile(pred.val, 0.025, na.rm = TRUE),
+    ci_high = quantile(pred.val, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  ) |> 
+  mutate(species=sp)
+
+write.csv(rc_ci, file.path(output_dir, "responce_curve_ci.csv"), row.names = FALSE)
+
+species_color <- "darkblue"
+
+plot_rc1 <- ggplot(rc_ci, aes(x = expl.val, y = median_prob)) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), 
+              alpha = 0.5,  color=species_color, fill=species_color) + #
+  geom_line(linewidth = 1) +
+  facet_wrap(~ expl.name, 
+             scales = "free_x", 
+             ncol=1, 
+             strip.position = "right") +
+  labs(x= "Predictor variable", y = "Distribution probability",
+       title=paste(sp)) +
+  theme_classic() + 
+   theme(
+    strip.position = "right",
+    strip.placement = "outside",
+    strip.text.y = element_text(
+      angle = 0,
+      hjust = 0,
+      face = "plain"
+    ),
+    strip.text.x = element_blank(),
+    strip.background = element_blank(),
+    strip.background.y = element_blank()
+  )
+plot_rc1
+```
+
+```{r}
+# getwd()
+# 
+# list.dirs("SDM_global/SDM_models/House_sparrow/House.sparrow/", recursive = TRUE)
+# 
+# list.files(
+#   "SDM_global/SDM_models/House_sparrow/House.sparrow",
+#   recursive = TRUE,
+#   include.dirs = TRUE
+# )
+# 
+# ensemble_file <- file.path(
+#   "SDM_global/SDM_models/House_sparrow/House.sparrow",
+#   "House.sparrow.House_sparrow.ensemble.models.out"
+# )
+# 
+# object_name <- load(ensemble_file)
+# ensembleOut <- get(object_name)
+# 
+# # individuals models
+# model_file <- file.path(
+#   species_dir,
+#   paste0(species_model, ".models.out")
+# )
+# 
+# object_name <- load(model_file)
+# modelOut <- get(object_name)
+# 
+# mods <- get_built_models(modelOut)
+```
+D:/Analyses IEB/R_niche_SDM/SDM_global/SDM_models/House_sparrow/House.sparrow/House.sparrow.House_sparrow.models.out
+
+Based on ensemble
+THe function bm_plotresponsecurve doesn't work with most recent Rstudio version (4.6.0). [works with v4.4.2]
+```{r based on ensemble model}
+ensembleOut
+mods <- get_built_models(ensembleOut)
+mods_wmean <- mods[grepl("EMwmeanByTSS", mods)]
+names(mods)
+
+rc <- bm_PlotResponseCurves(
+  bm.out = ensembleOut,
+  models.chosen = mods_wmean,
+  fixed.var = "median",
+  #show.variables = c("bio04", "bio05", "bio13", "bio14", "bio15", "ghf", "cropland", "grassland"),  
+  do.bivariate = FALSE,
+  do.plot = FALSE,  # Just get data
+  do.progress = TRUE)
+
+# assess whether the ensemble response is robust across algorithms and PA/run combinations
+# mods <- get_built_models(modelOut)
+# rc <- bm_PlotResponseCurves(
+#   bm.out = modelOut,
+#   models.chosen = mods,
+#   fixed.Var = "median",
+#   #show.variables = c("bio04", "bio05", "bio13", "bio14", "bio15", "ghf", "cropland", "grassland"),  
+#   do.bivariate = FALSE,
+#   do.plot = FALSE,  # Just get data
+#   do.progress = TRUE)
+
+
+#str(rc)          # Overall structure
+names(rc)        # List components (e.g., data, plots)
+head(rc[[1]])    # First data frame (variables + predictions)
+summary(rc[[1]]) # Summary stats
+
+rc$plot
+head(rc$tab) 
+glimpse(rc$tab)
+
+ggplot(rc[[1]], aes(x = expl.val, y = pred.val, color = pred.name)) +
+  geom_line() +
+  facet_wrap(~ expl.name, scales = "free_x") +
+  theme_classic()
+
+# Compute CIs
+rc_ci <- rc$tab %>%
+  filter(grepl("EMwmeanByTSS", pred.name)) %>%
+  group_by(expl.name, expl.val) %>%
+  summarise(
+    mean_prob = mean(pred.val, na.rm = TRUE),
+    ci_low = quantile(pred.val, 0.025, na.rm = TRUE),
+    ci_high = quantile(pred.val, 0.975, na.rm = TRUE),
+    .groups = "drop"
+  )
+# set color
+#ropi_clr <- "#887F8C"
+#caqu_clr <- "#2A2F4A"
+#hosp_clr <- "#8A5943"
+#mopa_clr <-"#55C562"
+
+species_color <- "darkblue"
+
+plot_rc <- ggplot(rc_ci, aes(x = expl.val, y = mean_prob)) +
+  geom_ribbon(aes(ymin = ci_low, ymax = ci_high), 
+              alpha = 0.5,  color=species_color, fill=species_color) + #
+  geom_line(size = 1.2) +
+  facet_wrap(~ expl.name, scales = "free_x") +
+  labs(x= "Predictor variable", y = "Distribution probability",
+       title=paste(sp)) +
+  theme_classic()
+plot_rc
+
+
+ggsave(file.path(output_dir, "response_curve.pdf"), plot_rc, width = 8.5, height = 6.5, units="cm", dpi = 300)
+
+#plots_rc[[sp]] <- plot_rc
+
+```
+
+
+```{r}
+rc_ensemble <- rc$tab |>
+  filter(grepl("EMwmeanByTSS", pred.name))
+
+ggplot(rc_ensemble, aes(x = expl.val, y = pred.val)) +
+  geom_line(linewidth = 1.1, colour = "darkblue") +
+  facet_wrap(~ expl.name, scales = "free_x") +
+  labs(
+    x = "Predictor value",
+    y = "Predicted suitability probability"
+  ) +
+  theme_classic()
+```
+
+
+
+
+
+## Save files
+
+```{r}
+terra::writeRaster(
+  suit,
+  file.path(output_dir, paste0(sp, "_suitability_EMwmeanByTSS_Chile.tif")),
+  overwrite = TRUE,
+  datatype = "FLT4S",
+  gdal = c("COMPRESS=DEFLATE", "PREDICTOR=3", "TILED=YES")
+)
+
+terra::writeRaster(
+  bin_tss,
+  file.path(output_dir, paste0(sp, "_binary_TSS_Chile.tif")),
+  overwrite = TRUE,
+  datatype = "INT1U",
+  gdal = c("COMPRESS=DEFLATE", "TILED=YES")
+)
+
+terra::writeRaster(
+  suitable_mask,
+  file.path(output_dir, paste0(sp, "_suitable_mask_TSS_Chile.tif")),
+  overwrite = TRUE,
+  datatype = "INT1U",
+  gdal = c("COMPRESS=DEFLATE", "TILED=YES")
+)
+
+# readr::write_csv(
+#   transfer_summary,
+#   file.path(output_dir, paste0(sp, "_transferability_summary.csv"))
+# )
+```
+
+
+```{r}
+fig_dir <- "SDM_global/figures"
+
+saveRDS(
+  plot_occ_list,
+  file = "SDM_global/figures/occurrence_rasters.rds"
+)
+
+saveRDS(
+  plot_suit_list,
+  file = "SDM_global/figures/suitability_rasters.rds"
+)
+
+saveRDS(
+  plot_bin_list,
+  file = "SDM_global/figures/binary_rasters.rds"
+)
+
+saveRDS(
+  plot_cv_list,
+  file = "SDM_global/figures/uncertainty_rasters.rds"
+)
+```
+
+
+not done for house sparrow as computer restarted halfway through
+```{r}
+save_file <- file.path(
+  "SDM_global", "SDM_output",
+  paste0(sp, "_16-10-2026.RData")
+)
+
+save.image(file = save_file)
+
+```
+
+
+
+
+```{r}
+aoi_utm
+```
+
+
+#4) Results
+```{r}
+species_list <- c(
+  "Rock pigeon",
+  "California quail",
+  "Ring-necked pheasant",
+  "House sparrow",
+  "Muscovy duck",
+  "Monk parakeet",
+  "Screaming cowbird"
+)
+
+```
+
+
+## Table paper
+All species summaries
+
+
+```{r transferability}
+getwd()
+list.dirs("SDM_global/SDM_output", recursive = FALSE)
+
+# list files
+files <- list.files(
+  path = "SDM_global/SDM_output",
+  pattern = "transferability_summary.csv$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+files
+
+
+# read and combine
+transfer <- map_dfr(files, function(f) {
+  read_csv(f, show_col_types = FALSE) %>%
+     select(-model) |> 
+    mutate(
+      #species_file = basename(f),
+      species = gsub("_", " ", basename(dirname(f))))
+    
+})
+
+write.csv(transfer, "allsp_transferability.csv")
+
+```
+
+
+```{r model performance}
+
+list.dirs("SDM_global/SDM_output", recursive = FALSE)
+
+# list files
+files <- list.files(
+  path = "SDM_global/SDM_output",
+  pattern = "validation_results.csv$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+files
+
+
+# read and combine
+validation_models <- map_dfr(files, function(f) {
+  read_csv(f, show_col_types = FALSE) %>%
+     #select(-model) |> 
+    mutate(
+      #species_file = basename(f),
+      species = gsub("_", " ", basename(dirname(f))))
+    
+})
+
+validation_sum <- validation_models |> 
+  group_by(algo, metric.eval) |> 
+  summarize(mean=mean(mean_validation), 
+            SD = mean(sd_validation))
+
+
+write.csv(transfer, "allsp_transferability.csv")
+
+
+```
+
+
+```{r variable importance}
+
+
+
+files.vi <- list.files(
+  path = "SDM_global/SDM_output",
+  pattern = "variable_importance_summary_v1.csv$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+
+files.vi
+
+# read and combine
+vi <- map_dfr(files.vi, function(f) {
+  read_csv(f, show_col_types = FALSE) %>%
+    mutate(
+      #species_file = basename(f),
+      species = gsub("_", " ", basename(dirname(f))))
+
+})
+
+vi$species <- factor(vi$species, levels = species_list)
+
+vi_table <- vi |>
+  mutate(
+    species = factor(species, levels = species_list)
+  ) |>
+  select(species, expl.var, mean_importance, sd_importance) |>
+  pivot_wider(
+    names_from = expl.var,
+    values_from = c(mean_importance, sd_importance),
+    names_glue = "{expl.var}_{.value}"
+  ) |>
+  #   mutate(
+  #   across(
+  #     where(is.numeric),
+  #     ~ round(.x, 2)
+  #   )
+  # ) |>
+  rename_with(
+    \(x) if_else(
+      str_detect(x, "_sd_importance$"),
+      str_replace(x, "_sd_importance$", "_sd"),
+      str_remove(x, "_mean_importance$")
+    )
+  ) |>
+  arrange(species)
+
+
+
+write.csv(vi_table, "allsp_variable importance.csv")
+
+ggplot(vi, aes(x = mean_importance, y = species)) +
+  geom_pointrange(
+    aes(xmin = min_importance, xmax = max_importance),
+    size = 0.4
+  ) +
+  facet_wrap(~ expl.var) +
+  labs(
+    x = "Permutation variable importance\n(mean and range across permutations)",
+    y = NULL
+  ) +
+  theme_classic()
+
+ggsave(file.path(output_dir, "variable_importance_plot.csv"))
+```
+
+
+
+
+## Plots paper
+### helpers
+
+```{r}
+species_list <- c(
+  "Rock pigeon",
+  "California quail",
+  "Ring-necked pheasant",
+  "House sparrow",
+  "Muscovy duck",
+  "Monk parakeet",
+  "Screaming cowbird"
+)
+
+
+desired_order <- c(
+  "Rock_pigeon",
+  "California_quail",
+  "Ring_necked_pheasant",
+  "House_sparrow",
+  "Muscovy_duck",
+  "Monk_parakeet",
+  "Screaming_cowbird"
+)
+
+desired_order1 <- c(
+  "Rock.pigeon",
+  "California.quail",
+  "Ring.necked.pheasant",
+  "House.sparrow",
+  "Muscovy.duck",
+  "Monk.parakeet",
+  "Screaming.cowbird"
+)
+
+```
+
+
+```{r}
+north_arrow_panel <- ggplot() +
+  annotation_north_arrow(
+    location = "centre",
+    which_north = "true",
+    style = north_arrow_minimal(
+      text_size = 6,
+      line_width = 0.3
+    ),
+    height = unit(6, "mm"),
+    width = unit(4, "mm")
+  ) +
+  theme_void() +
+  theme(
+    plot.margin = ggplot2::margin(0, 0, 0, 0)
+  )
+```
+### import rasters
+
+```{r ensemble rasters}
+library(ggplot2)
+library(tidyterra)
+library(patchwork)
+
+
+fig_dir <- file.path("R_niche_SDM/SDM_global/figures")
+
+fig_dir <- "D:/Analyses IEB/R_niche_SDM/SDM_global/figures"
+
+list.files(fig_dir, pattern = "_suitability\\.tif$")
+
+suit_files <- file.path(
+  fig_dir,
+  paste0(desired_order, "_suitability.tif")
+)
+
+cv_files <- file.path(
+  fig_dir,
+  paste0(desired_order, "_uncertainty.tif")
+)
+
+bin_dir <- "D:/Analyses IEB/R_niche_SDM/SDM_global/SDM_output"
+
+list.files(path = "SDM_global/SDM_output",
+  pattern = "_binary_TSS_ensemble_Chile.tif$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+bin_files <- list.files(path = "SDM_global/SDM_output",
+  pattern = "_binary_TSS_ensemble_Chile.tif$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+# Check that every expected file exists
+stopifnot(all(file.exists(suit_files)))
+stopifnot(all(file.exists(cv_files)))
+stopifnot(all(file.exists(bin_files)))
+
+suit_stack <- rast(suit_files)
+cv_stack   <- rast(cv_files)
+bin_stack  <- rast(bin_files)
+
+names(suit_stack) <- desired_order
+names(cv_stack)   <- desired_order
+names(bin_stack)  <- desired_order1
+```
+
+
+
+###plot continuous suitability
+
+```{r}
+suit_norm <- suit_stack / 1000
+
+terra::minmax(suit_norm, compute = TRUE)
+
+global_range <- terra::minmax(suit_norm)
+global_range
+
+suit_limits <- c(
+  min(global_range[1, ], na.rm = TRUE),
+  max(global_range[2, ], na.rm = TRUE)
+)
+
+plot(
+  suit_norm,
+  axes = FALSE,
+  box = FALSE,
+  main = names(suit_norm),
+  range = suit_limits,
+  nc = 7
+)
+
+
+
+plot_suitability <- function(suit_rast, sp) {
+  ggplot() +
+    geom_spatraster(data = suit_rast) +
+    scale_fill_viridis_c(
+      name = "Suitability",
+      limits = suit_limits,
+      na.value = "transparent"
+      #limits = c(0, 1),
+      #breaks = seq(0, 1, by = 0.25),
+      #labels = sprintf("%.1f", seq(0, 1, by = 0.25)),
+    ) +
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      label = sp,
+      hjust = 1, #Increase hjust above 0 to move the rotated text right, away from the left edge.
+      vjust = 1.25, #Decrease vjust toward 1 or below to move it up, closer to the top edge
+      size = 3.2,
+      angle = 90,
+      fontface = "bold"
+    ) +
+    #labs(title = sp) +
+    theme_void() +
+    theme(
+      plot.title = element_text(hjust = 0.5, size = 10),
+      legend.position = "bottom"
+    )
+}
+names(suit_norm) <- species_list
+
+suit_plots <- lapply(seq_along(names(suit_norm)), function(i) {
+  plot_suitability(
+    suit_norm[[i]], 
+    names(suit_norm)[i])
+})
+
+combined_plot <- wrap_plots(suit_plots, ncol = 7) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "right")
+
+combined_plot
+
+ggsave("SDM_global/aim2_continous_suit.pdf",  
+       combined_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm"
+       ) 
+
+ggsave("SDM_global/aim2_continous_suit.png",  
+       combined_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm", 
+       dpi = 300
+       ) 
+```
+
+
+
+```{r}
+class(suit_norm)
+length(suit_norm)
+
+# If it is a SpatRaster:
+terra::nlyr(suit_norm)
+names(suit_norm)
+
+names(suit_norm) <- species_list
+
+plot_suitability <- function(suit_rast, 
+                             sp,
+                             show_lat_labels = FALSE,
+                             show_lon_labels = FALSE,
+                             add_north_arrow = FALSE) {
+  
+  show_axes <- show_lat_labels || show_lon_labels
+  
+  p <- ggplot() +
+    geom_spatraster(data = suit_rast) +
+    scale_fill_viridis_c(
+      name = "Suitability",
+      limits = suit_limits,
+      na.value = "transparent"
+    ) +
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      label = sp,
+      hjust = 1,
+      vjust = 1.25,
+      size = 3.2,
+      angle = 90,
+      fontface = "bold"
+    ) +
+    scale_x_continuous(
+      breaks = seq(-75, -65, by = 5),
+      labels = if (show_lon_labels) {
+        function(x) paste0(abs(x), "°W")
+      } else {
+        NULL
+      }
+    ) +
+    scale_y_continuous(
+      breaks = seq(-55, -20, by = 10),
+      labels = if (show_lat_labels) {
+        function(x) paste0(abs(x), "°S")
+      } else {
+        NULL
+      }
+    ) +
+    coord_sf(expand = FALSE) +
+    theme_classic(
+      base_size = 7
+    ) +
+     theme(
+      axis.line = if (show_axes) {
+        element_line(linewidth = 0.2, colour = "grey30")
+      } else {
+        element_blank()
+      },
+      axis.ticks = if (show_axes) {
+        element_line(linewidth = 0.2, colour = "grey30")
+      } else {
+        element_blank()
+      },
+      axis.text.x = if (show_lon_labels) {
+        element_text(
+          size = 5.5,
+          colour = "grey30",
+          margin = ggplot2::margin(t = 1)
+        )
+      } else {
+        element_blank()
+      },
+      axis.text.y = if (show_lat_labels) {
+        element_text(
+          size = 5.5,
+          colour = "grey30",
+          margin = ggplot2::margin(r = 1)
+        )
+      } else {
+        element_blank()
+      },
+      axis.title = element_blank(),
+      plot.title = element_text(hjust = 0.5, size = 10),
+      legend.position = "bottom",
+      plot.margin = ggplot2::margin(2, 2, 2, 2)
+    )
+  
+    if (add_north_arrow) {
+    p <- p + 
+      annotation_north_arrow(location = "br", 
+                              which_north = "true",
+                         style = north_arrow_fancy_orienteering(),
+                         height = unit(0.7, "cm"), width = unit(0.7, "cm"),
+                          pad_x = unit(0.15, "cm"),
+                         pad_y = unit(1.8, "cm")) # move arrow upward
+      #                    ) + 
+      # annotation_scale(
+      #                 location = "br",
+      #                 width_hint = 0.15,
+      #                 height = unit(0.12, "cm"),
+      #                 text_cex = 0.5,
+      #                 line_width = 0.25,
+      #                 pad_x = unit(0.15, "cm"),
+      #                 pad_y = unit(1.6, "cm")
+      #               )
+      # 
+  }
+  p
+  
+}
+
+
+n_layers <- terra::nlyr(suit_norm)
+
+plots <- lapply(seq_len(n_layers), function(i) {
+  
+  p <- plot_suitability(
+    suit_rast = suit_norm[[i]],
+    sp = names(suit_norm)[i],
+    show_lat_labels = i == 1,     # latitude labels on first map only
+    show_lon_labels = i %in% c(1),  # sparse longitude labels
+    add_north_arrow = i == 7)
+  
+
+})
+
+length(plots)
+
+combined_plot <- wrap_plots(plots, ncol = 7) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "right")
+
+combined_plot
+
+ggsave("SDM_global/aim2_continous_suit_axes.pdf",  
+       combined_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm"
+       ) 
+
+ggsave("SDM_global/aim2_continous_suit_axes.png",  
+       combined_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm", 
+       dpi = 300
+       ) 
+
+
+```
+```{r}
+library(ggspatial)
+
+p1 <- plot_suitability(
+  suit_rast = suit_norm[[1]],
+  sp = names(suit_norm)[1],
+  show_lat_labels = TRUE,
+  show_lon_labels = TRUE
+) +
+    annotation_north_arrow(location = "br", 
+                              which_north = "true",
+                         style = north_arrow_fancy_orienteering(),
+                         height = unit(0.7, "cm"), width = unit(0.7, "cm"),
+                          pad_x = unit(0.15, "cm"),
+                         pad_y = unit(1.8, "cm") # move arrow upward
+                         ) + 
+      annotation_scale(
+                      location = "br",
+                      width_hint = 0.15,
+                      height = unit(0.12, "cm"),
+                      text_cex = 0.5,
+                      line_width = 0.25,
+                      pad_x = unit(0.15, "cm"),
+                      pad_y = unit(1.6, "cm")
+                    )
+
+p1
+```
+
+
+###plot uncertainty
+coefficient of variation among the ensemble-model predictions
+
+report
+```{r}
+global(cv_stack, fun = "range", na.rm = TRUE)
+global(cv_stack, fun = "mean", na.rm = TRUE)
+global(cv_stack, fun = "sd", na.rm = TRUE)
+
+summary(values(cv_stack))
+
+plot(cv_stack[[1]])
+hist(values(cv_stack[[1]]), breaks = 50)
+quantile(values(cv_stack[[1]]), probs = c(0, .25, .5, .75, .9, .95, .99, 1), na.rm = TRUE)
+
+head(values(cv_stack[[1]]))
+unique(values(cv_stack[[1]]))[1:20]
+
+
+cv_summary <- global(cv_stack, fun = function(x) {
+  c(
+    median = median(x, na.rm = TRUE),
+    q75 = quantile(x, 0.75, na.rm = TRUE),
+    q95 = quantile(x, 0.95, na.rm = TRUE),
+    max = max(x, na.rm = TRUE)
+  )
+})
+
+cv_summary
+
+write.csv(cv_summary, "SDM_global/cv_summary.csv")
+```
+
+
+```{r}
+
+
+
+# plot
+cv_ranges <- terra::minmax(cv_stack, compute = TRUE)
+
+# cv_limits <- c(
+#   min(cv_ranges[1, ], na.rm = TRUE),
+#   max(cv_ranges[2, ], na.rm = TRUE)
+# )
+# 
+# cv_breaks <- pretty(cv_limits, n = 5)
+# cv_breaks <- cv_breaks[cv_breaks >= cv_limits[1] & cv_breaks <= cv_limits[2]]
+
+
+cv_norm <- cv_stack / 100
+cv_limits <- c(0, ceiling(max(terra::minmax(cv_norm)[2, ], na.rm = TRUE)))
+cv_breaks <- seq(0, cv_limits[2], by = 0.5)
+
+
+
+cv_norm
+terra::minmax(cv_norm, compute = TRUE)
+global(cv_norm, fun = range, na.rm = TRUE)
+
+palette_warning <- colorRampPalette(c("lightyellow", "orange", "firebrick"))(100)
+
+plot_uncertainty <- function(cv_stack, sp) {
+  ggplot() +
+    geom_spatraster(data = cv_stack) +
+   scale_fill_gradientn(
+      name = "Uncertainty",
+      colours = palette_warning,
+      limits = cv_limits,
+      breaks = cv_breaks,
+      labels = sprintf("%.1f", cv_breaks),
+      na.value = "transparent"
+    ) +
+     annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      label = sp,
+      hjust = 1, #Increase hjust above 0 to move the rotated text right, away from the left edge.
+      vjust = 1.25, #Decrease vjust toward 1 or below to move it up, closer to the top edge
+      size = 3.2,
+      angle = 90,
+      fontface = "bold"
+    ) +
+    #labs(title = sp) +
+    theme_void() +
+    theme(
+      plot.title = element_text(hjust = 0.5, size = 10),
+      legend.position = "bottom"
+    )
+}
+names(cv_norm) <- species_list
+
+#plot_uncertainty(cv_norm[[1]], names(cv_norm)[1])
+
+cv_plots <- lapply(seq_along(names(cv_norm)), function(i) {
+  plot_uncertainty(
+    cv_norm[[i]], 
+    names(cv_norm)[i])
+})
+
+cv_plot <- wrap_plots(cv_plots, ncol = 7) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "right")
+
+cv_plot
+
+ggsave("SDM_global/aim2_uncertain.pdf",  
+       cv_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm"
+       ) 
+
+ggsave("SDM_global/aim2_uncertain.png",  
+       cv_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm",
+       dpi = 300
+       ) 
+```
+Ensemble uncertainty was quantified as the coefficient of variation (CV) among ensemble-model predictions, expressed as a proportion.
+
+Although the ensemble models performed well against independent Chilean occurrences, the coefficient of variation among individual-model predictions revealed considerable spatial uncertainty, particularly for monk parakeet and, to a lesser extent, Muscovy duck, house sparrow, and California quail. Median CV values ranged from 54.6% for rock pigeon to 120.0% for monk parakeet, and CV values above 100% indicated that the standard deviation among individual-model predictions exceeded mean predicted suitability in parts of the projected range. Such disagreement is expected where predictions approach the margins of the calibrated environmental space or where mean suitability is low, because algorithms can differ substantially in how they extrapolate beyond the conditions represented by occurrence records. These patterns therefore should not be interpreted as model failure; rather, they identify areas where the ensemble estimate of suitability is less robust and where future surveys or additional environmental information would be most valuable.
+
+
+### plot occurrences
+
+```{r}
+species_list <- c(
+  "Rock pigeon",
+  "California quail",
+  "Ring-necked pheasant",
+  "House sparrow",
+  "Muscovy duck",
+  "Monk parakeet",
+  "Screaming cowbird"
+)
+```
+
+
+```{r}
+
+
+chile_occ <- occs_filt7species |>
+  filter(status == "invaded_chile") |>
+  distinct(lon, lat, .keep_all = TRUE)
+unique(chile_occ$country)
+unique(chile_occ$species)
+nrow(chile_occ)
+
+stopifnot(all(c("lon", "lat") %in% names(chile_occ)))
+
+chile_sf  <- st_as_sf(chile_occ,  coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+```
+
+
+```{r}
+crs(mainland_sf)==crs(chile_sf)
+
+map_crs <- st_crs(mainland_sf)  # EPSG:6933
+
+occ_map <- st_transform(chile_sf, map_crs) |> 
+  mutate(
+    species = factor(
+      species,
+      levels = species_list
+    )
+  )
+
+mainland_bbox <- st_bbox(mainland_sf)
+
+map_limits <- coord_sf(
+  xlim = c(mainland_bbox["xmin"], mainland_bbox["xmax"]),
+  ylim = c(mainland_bbox["ymin"], mainland_bbox["ymax"]),
+  crs = map_crs,
+  expand = FALSE
+)
+```
+
+
+```{r}
+
+species_list == unique(occ_map$species)
+
+plot_occurrences <- function(occurrences, sp) {
+  
+  occ_sp <- occurrences |>
+    filter(species == sp)
+  
+  ggplot() +
+    geom_sf(
+      data = mainland_sf,
+      fill = "white",
+      colour = "grey85",
+      linewidth = 0.1
+    ) +
+    geom_sf(
+      data = occ_sp,
+      shape = 21,
+      fill = "lightgrey",
+      colour = "darkblue",
+      linewidth = 0.4,
+      size = 1.1
+    ) +
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      label = as.character(sp),
+      hjust = -0.05,
+      vjust = 1.2,
+      size = 3.2,
+      angle = 90,
+      fontface = "bold"
+    ) +
+     map_limits +
+    theme_void() +
+    theme(
+            plot.title = element_text(hjust = 0.5, size = 10),
+      legend.position = "bottom"
+    )
+}
+
+occ_plots <- lapply(species_list, function(sp) {
+  plot_occurrences(occ_map, sp)
+})
+
+names(occ_plots) <- species_list
+
+occ_plot <- wrap_plots(occ_plots, ncol = 7)
+
+occ_plot
+
+ggsave("SDM_global/eBird_records.pdf",  
+       cv_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm"
+       ) 
+
+ggsave("SDM_global/eBird_records.png",  
+       cv_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm",
+       dpi = 300
+       ) 
+
+```
+
+### plot binary suitability
+
+```{r}
+species_list
+names(bin_stack)
+
+identical(names(bin_stack), species_list)
+
+tibble(
+  panel = seq_along(names(bin_stack)),
+  species = names(bin_stack)
+)
+
+
+for (i in seq_along(names(bin_stack))) {
+  
+  sp <- names(bin_stack)[i]
+  
+  cat("\nPanel", i, ":", sp, "\n")
+  
+  print(
+    plot_binary(
+      binary = bin_stack[[i]],
+      occurrences = occ_map,
+      sp = sp
+    )
+  )
+  
+  readline(prompt = "Press [Enter] for next species: ")
+}
+
+species_list
+
+plot(bin_stack[["Rock pigeon"]])
+plot(bin_stack[["California quail"]])
+
+plot(bin_stack[["Ring-necked pheasant"]])
+names(bin_stack[[3]])
+plot(bin_stack[["House sparrow" ]])
+
+
+plot(bin_stack[["Muscovy duck"]])
+
+
+plot(bin_stack[["Monk parakeet"]])
+
+
+plot(bin_stack[["Screaming cowbird" ]])
+
+
+```
+```{r}
+class(bin_stack)
+typeof(bin_stack)
+length(bin_stack)
+names(bin_stack)
+
+str(bin_stack, max.level = 1)
+
+class(bin_stack[[1]])
+head(bin_stack[[1]])
+
+terra::crs(bin_stack[[1]], describe = TRUE)$crs
+sf::st_crs(occ_map)
+
+terra::ext(bin_stack[[1]])
+sf::st_bbox(occ_map)
+
+library(terra)
+
+bin_stack <- rast(bin_files)
+
+# Assign CRS to the entire multi-layer SpatRaster
+bin_stack <- set.crs(bin_stack, "EPSG:4326")
+
+# Check
+crs(bin_stack)
+nlyr(bin_stack)
+names(bin_stack)
+ext(bin_stack)
+
+# Confirm
+terra::crs(bin_stack[[1]], describe = TRUE)$crs
+terra::ext(bin_stack[[1]])
+
+
+library(terra)
+library(sf)
+
+bin_stack <- set.crs(bin_stack, "EPSG:4326")
+
+occ_map_wgs84 <- st_transform(occ_map, crs = 4326)
+
+crs(bin_stack)
+ext(bin_stack)
+st_bbox(occ_map_wgs84)
+```
+
+
+
+```{r}
+
+
+plot_binary <- function(
+  binary,
+  occurrences,
+  sp,  
+  show_lat_labels = FALSE,
+  show_lon_labels = FALSE,
+  add_north_arrow = FALSE) {
+  
+  show_axes <- show_lat_labels || show_lon_labels
+
+
+   binary_cat <- binary |>
+    mutate(across(1, ~ factor(.x, levels = c(0, 1))))
+   
+    occ_sp <- occurrences |>
+    filter(species == sp) |> 
+    mutate(occurrence = "Occurrence\nrecord")
+  
+  
+   b <- ggplot() +
+      geom_spatraster(data = binary_cat) +
+    scale_fill_manual(
+      values = c(
+        "0" = "#301934",
+        "1" = "#f1a340"
+      ),
+      labels = c("0" = "Unsuitable", "1" = "Suitable"),
+      na.value = "transparent",
+      na.translate = FALSE,
+      name = NULL
+    ) +
+    # geom_sf(
+    #   data = occ_sp,
+    #   shape = 21,
+    #   fill = NA,
+    #   colour = "darkblue",
+    #   linewidth = 0.4,
+    #   size = 1
+    # ) +
+  geom_sf(
+      data = occ_sp,
+      aes(colour = occurrence),
+      fill =  "white", #alpha("lightgrey", 0.5),
+    shape = 21,
+    size = 1,
+    alpha = 0.7,
+    stroke = 0.3,
+    ) +
+    scale_color_manual(
+      values = c("Occurrence\nrecord" = "darkblue"),
+      name = NULL,
+      guide = guide_legend(
+        override.aes = list(
+          shape = 21,
+          fill = "white",
+          stroke = 0.5,
+          alpha=1, 
+          size = 2.5
+        ))
+    ) +
+    guides(
+      fill = guide_legend(
+        order = 1,
+        override.aes = list(shape = NA)
+      )
+    ) +
+      
+    annotate(
+      "text",
+      x = -Inf,
+      y = Inf,
+      label = sp,
+      hjust = 1, #Increase hjust above 0 to move the rotated text right, away from the left edge.
+      vjust = 1.25, #Decrease vjust toward 1 or below to move it up, closer to the top edge
+      size = 3.2,
+      angle = 90,
+      fontface = "bold"
+    ) +
+   scale_x_continuous(
+      breaks = seq(-75, -65, by = 5),
+      labels = if (show_lon_labels) {
+        function(x) paste0(abs(x), "°W")
+      } else {
+        NULL
+      }
+    ) +
+    scale_y_continuous(
+      breaks = seq(-55, -20, by = 10),
+      labels = if (show_lat_labels) {
+        function(x) paste0(abs(x), "°S")
+      } else {
+        NULL
+      }
+    ) +
+    coord_sf(expand = FALSE) +
+    theme_classic(
+      base_size = 7
+    ) +
+     theme(
+      axis.line = if (show_axes) {
+        element_line(linewidth = 0.2, colour = "grey30")
+      } else {
+        element_blank()
+      },
+      axis.ticks = if (show_axes) {
+        element_line(linewidth = 0.2, colour = "grey30")
+      } else {
+        element_blank()
+      },
+      axis.text.x = if (show_lon_labels) {
+        element_text(
+          size = 5.5,
+          colour = "grey30",
+          margin = ggplot2::margin(t = 1)
+        )
+      } else {
+        element_blank()
+      },
+      axis.text.y = if (show_lat_labels) {
+        element_text(
+          size = 5.5,
+          colour = "grey30",
+          margin = ggplot2::margin(r = 1)
+        )
+      } else {
+        element_blank()
+      },
+      axis.title = element_blank(),
+      plot.title = element_text(hjust = 0.5, size = 10),
+      legend.position = "bottom",
+      plot.margin = ggplot2::margin(2, 2, 2, 2)
+    )
+    
+        if (add_north_arrow) {
+    b <- b + 
+      annotation_north_arrow(location = "br", 
+                              which_north = "true",
+                         style = north_arrow_fancy_orienteering(),
+                         height = unit(0.7, "cm"), width = unit(0.7, "cm"),
+                          pad_x = unit(0.15, "cm"),
+                         pad_y = unit(1.8, "cm"))
+    
+        }
+   b
+}
+
+
+names(bin_stack) <- species_list
+
+bin_plots <- lapply(seq_along(names(bin_stack)), function(i) {
+  
+  sp <- names(bin_stack)[i]
+  
+  plot_binary(
+    binary = bin_stack[[i]], 
+    occurrences = occ_map,
+    sp = sp,
+    show_lat_labels = i == 1,     # latitude labels on first map only
+    show_lon_labels = i %in% c(1),  # sparse longitude labels
+    add_north_arrow = i == 7
+  )
+})
+
+
+combined_bin_plot <- wrap_plots(bin_plots, ncol = 7) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "right")
+
+combined_bin_plot
+
+ggsave("SDM_global/aim2_binary_occ_axes.pdf",  
+       combined_bin_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm"
+       ) 
+
+ggsave("SDM_global/aim2_binary_occ_axes.png",  
+       combined_bin_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm",
+       dpi = 300
+       ) 
+
+ggsave("SDM_global/aim2_binary_occ_axes.tif",  
+       combined_bin_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm",
+       dpi = 300
+       ) 
+```
+
+
+
+### plot response curves
+
+```{r}
+
+files_rc <- list.files(
+  path = "SDM_global/SDM_output",
+  pattern = "responce_curve_ci.csv$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+files_rc
+
+
+# read and combine
+rc <- map_dfr(files_rc, function(f) {
+  read_csv(f, show_col_types = FALSE) %>%
+    mutate(
+      #species_file = basename(f),
+      species = gsub("_", " ", basename(dirname(f))))
+    
+})
+
+
+rc <- rc |>
+  mutate(
+    species = factor(species, levels = species_list)
+  )
+
+combined_rc_plot <- ggplot(
+  rc,
+  aes(x = expl.val, y = median_prob)
+) +
+  geom_ribbon(
+    aes(ymin = ci_low, ymax = ci_high),
+    fill = species_color,
+    colour = species_color,
+    alpha = 0.25
+  ) +
+  geom_line(linewidth = 1.1, colour = species_color) +
+  facet_grid(
+    rows = vars(species),
+    cols = vars(expl.name),
+    scales = "free"
+  ) +
+  labs(
+    x = "Predictor variable",
+    y = "Distribution probability"
+  ) +
+  theme_classic() +
+  theme(
+    strip.background = element_blank(),
+    strip.text.y = element_text(
+      angle = 0,
+      hjust = 0,
+      size = 8,
+      face = "plain"
+    ),
+    strip.text.x = element_text(size = 8, face = "plain"),
+    axis.text.x = element_text(
+      size = 7,
+      angle = 45,
+      hjust = 1
+    ),
+    axis.text.y = element_text(size = 7),
+    axis.title = element_text(size = 9)
+  )
+
+combined_rc_plot
+
+ggsave("SDM_global/aim2_response curves.png",  
+       combined_rc_plot,
+       width    = 18,
+       height   = 18,
+       units    = "cm",
+       dpi = 300
+       ) 
+```
+Response curves indicated that the relative influence and shape of environmental relationships varied among species. Human footprint was the strongest and most consistent positive predictor for the synanthropic species, with suitability increasing markedly along the human-modification gradient. In contrast, climatic variables generally produced nonlinear responses, with suitability peaking at intermediate temperature or precipitation conditions for several species. Grassland cover showed positive marginal effects for the gamebirds, particularly the California quail and ring-necked pheasant, although the strength of this relationship varied among species. Because response curves represent marginal effects with all other variables held at their median values, these patterns should be interpreted as model-based associations rather than independent causal effects.

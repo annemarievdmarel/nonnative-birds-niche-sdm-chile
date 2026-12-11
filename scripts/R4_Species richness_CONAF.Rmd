@@ -1,0 +1,3608 @@
+---
+title: "Species richness and hotspot map"
+author: "Annemarie"
+date: "2026-05-14"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+https://github.com/mpadge/hotspotr 
+
+# load libraries
+```{r}
+library(sf)
+library(dplyr)
+library(terra)
+library(ggplot2)
+library(tidyverse)
+library(readr)
+library(purrr)
+library(scales)
+library(rphylopic)
+library(patchwork)
+library(viridis)
+library(tidyterra)
+library(rnaturalearth)
+
+```
+
+```{r}
+species_master <- tibble(
+  species = c(
+    "Muscovy duck", "Red-crested cardinal", "Shiny cowbird", "Screaming cowbird",
+    "House sparrow", "Ring-necked pheasant", "California quail", "Monk parakeet",
+    "Red-fronted parrot", "Mitred parakeet", "Rock pigeon"
+  ),
+  scientific_name = c(
+    "Cairina moschata", "Paroaria coronata", "Molothrus bonariensis", "Molothrus rufoaxillaris",
+    "Passer domesticus", "Phasianus colchicus", "Callipepla californica", "Myiopsitta monachus",
+    "Psittacara erythrogenys", "Psittacara mitratus", "Columba livia"
+  ),
+  native_countries = list(
+    c("MX","GT","BZ","HN","NI","CR","PA","CO","VE","GY","SR","GF","EC","PE","BO","BR","PY","AR","UY"),
+    c("AR","BO","PY","UY","BR"),
+    c("CO","VE","GY","SR","GF","EC","PE","BR","BO","PY","UY","AR","TT"),
+    c("AR","PY","BO","BR","UY"),
+    c("DZ","EG","LY","MA","TN","AT","BE","BG","CH","CY","CZ","DE","DK","EE","ES","FI","FR","GB","GR","HR","HU","IE","IT","LT","LU","LV","NL","NO","PL","PT","RO","RU","SE","SI","SK","UA","CN","IN","IR","IQ","IL","JP","JO","KZ","KG","LB","MN","NP","OM","PK","SA","SY","TJ","TM","TR","UZ","YE"),
+    c("CN","RU","KP","KR","MN","VN","LA","MM","KG","KZ","UZ","TJ","TM","GE","AM","AZ","TR","IR"),
+    c("MX","US"),
+    c("AR","BO","BR","PY","UY"),
+    c("EC","PE"),
+    c("PE","BO","AR"),
+    c("GB","IE","FR","ES","PT","IT","GR","MT","TR","LB","SY","IL","PS","JO","EG","MA","DZ","TN","LY","SD","OM","AE","AZ","KZ","TM","UZ","KG","TJ","PK","IN","NP","CN")
+  )
+)
+```
+
+# Import
+## maps
+
+```{r}
+
+# aoi <- st_read("../R_SDM/outputs/aoi_chile.shp") # area_vect
+# aoi       <- st_transform(aoi, "EPSG:32719")     ###sf 
+# aoi_union  <- st_union(st_make_valid(aoi))
+
+mainland_sf <- sf::st_read(
+  "../Data/maps_Chile/chile_without_remote_islands.gpkg",
+  layer = "chile_without_remote_islands",
+  quiet = TRUE
+)
+# Project mainland to the same CRS
+mainland_utm <- st_transform(mainland_sf, "EPSG:32719")
+mainland_utm <- st_make_valid(mainland_utm)
+chile_v <- vect(mainland_sf)
+
+parks <- st_read("../Data/maps_Chile/Snaspe/snaspe.shp")
+crs(parks)
+
+pas_utm <- st_transform(parks, "EPSG:32719")
+pas_utm  <- st_make_valid(pas_utm)
+
+pas_clip <- st_intersection(pas_utm, mainland_utm) |>
+  dplyr::select(-objectid, -Region)
+
+pas_clip$Nombre
+
+n_distinct(pas_clip$Nombre)
+
+#chile <- rnaturalearth::ne_countries(country = "Chile", returnclass = "sf")
+```
+
+```{r}
+## Reproject protected areas to WGS84
+pas_wgs84 <- st_transform(parks, 4326) |>
+  st_make_valid()
+
+## Clip to mainland, also in WGS84
+mainland_wgs84 <- st_transform(mainland_sf, 4326) |>
+  st_make_valid()
+
+pas_clip_wgs84 <- st_intersection(pas_wgs84, mainland_wgs84) |>
+  dplyr::select(-any_of(c("objectid", "Region")))
+
+## Convert to terra vector for raster operations
+pas_v <- vect(pas_clip_wgs84)
+```
+
+
+## Binary suitability rasters
+```{r}
+# binary_maps/ should contain one 0/1 raster per species
+files.rast <- list.files(
+  path = "SDM_global/SDM_output",
+  pattern = "_binary_TSS_ensemble_Chile\\.tif$",
+  recursive = TRUE,
+  full.names = TRUE,
+  ignore.case = TRUE
+)
+files.rast
+
+sdm_stack <- rast(files.rast)
+```
+
+
+##Species occurrences
+
+```{r}
+occs_filt <- read.csv("data/occurrences_filtered_final.csv" ) 
+
+chile_occ <- occs_filt |>
+  filter(status == "invaded_chile",
+         species!="Shiny cowbird") |>
+  distinct(species, lon, lat, .keep_all = TRUE)
+unique(chile_occ$country)
+unique(chile_occ$species)
+nrow(chile_occ)
+
+stopifnot(all(c("lon", "lat") %in% names(chile_occ)))
+
+occ_wgs84  <- st_as_sf(chile_occ,  coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+occ_v <- vect(occ_wgs84)
+#occ_utm <- st_transform(occ_wgs84 , st_crs(32719))
+
+#st_crs(occ_utm)$epsg
+#nrow(occ_utm)
+#head(occ_utm)
+#st_crs(sdm_stack)
+```
+
+## extensions
+| Task                                        | Best CRS   | Objects                                                                    |
+| ------------------------------------------- | ---------- | -------------------------------------------------------------------------- |
+| Map display / composite figure              | EPSG:6933  | mainland_sf, pas_pts, pas_sum, pas_union_wgs84, occ_sf, rich_rast, hotspot |
+| Area calculations                           | EPSG:32719 | mainland_utm, pas_union_utm, pas_clip                                      |
+| Raster overlay and occurrence spatial tests | EPSG:4326  | rich_rast, hotspot, pas_v, occ_v                                           |
+
+# Binary suitability raster: Species richness 
+
+```{r raster}
+getwd()
+# Raster richness from binary suitability maps
+
+rich_rast <- app(sdm_stack, sum, na.rm = TRUE)
+names(rich_rast) <- "richness"
+
+# Save outputs
+#writeRaster(rich_rast, "SDM_output/species_richness_raster.tif", overwrite = TRUE)
+
+# plot
+rich_df <- as.data.frame(rich_rast, xy = TRUE, na.rm = TRUE)
+colnames(rich_df) <- c("x", "y", "richness")
+names(rich_df)
+head(rich_df)
+
+
+
+```
+
+```{r}
+plot_rich <- ggplot() +
+  geom_spatraster(data = richness_rast) +
+  # geom_sf(
+  #   data = mainland_sf,
+  #   fill = NA,
+  #   colour = "grey30",
+  #   linewidth = 0.4
+  # ) +
+  scale_fill_viridis_c(
+    option = "C",
+    name = "Species richness",
+    na.value = "transparent"
+  ) +
+  coord_sf(expand = FALSE) +
+  labs(title = "Species richness") +
+  theme_void(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    legend.position = "bottom"
+  )
+
+plot_rich
+```
+
+
+
+# Hotspot 
+
+## hotspot calculation
+```{r}
+
+# Define hotspot 
+#rich_rast <- richness
+terra::freq(rich_rast, digits = 0)  #richness vs rich_rast
+
+terra::global(rich_rast, fun = c("min", "max", "mean"), na.rm = TRUE)
+
+#thr <- 4 # absolute cutoff
+#thr <- quantile(values(rich_rast), 0.75, na.rm = TRUE) #quantile cutoff
+thr <- terra::quantile(values(rich_rast), probs = 0.9, na.rm = TRUE) #top 10% of non-NA cells
+
+hotspot <- rich_rast >= thr
+hotspot <- mask(hotspot, rich_rast)
+names(hotspot) <- "hotspot"
+hotspot[is.nan(hotspot)] <- NA
+
+freq(hotspot)
+
+hs_vals <- values(hotspot, mat = FALSE)
+sum(hs_vals == 1, na.rm = TRUE)
+sum(hs_vals == 0, na.rm = TRUE)
+
+plot(hotspot)
+
+
+n_hotspot_cells <- global(hotspot, "sum", na.rm = TRUE)[][1]
+
+```
+
+```{r check}
+## Full hotspot map: top 10% of valid richness cells
+hs_all <- rich_rast >= thr
+hs_all <- mask(hs_all, rich_rast)
+names(hs_all) <- "hotspot_all"
+
+## Replace NaN with NA, if present
+hs_all[is.nan(hs_all)] <- NA
+
+## Check
+freq(hs_all)
+
+hs_vals <- values(hs_all, mat = FALSE)
+sum(hs_vals == 1, na.rm = TRUE)
+sum(hs_vals == 0, na.rm = TRUE)
+
+thr
+freq(hotspot)
+global(hotspot, "sum", na.rm = TRUE)[[1]]
+global(rich_rast, "sum", na.rm = TRUE)[[1]]
+
+minmax(rich_rast)
+freq(rich_rast)
+
+minmax(rich_rast)
+freq(rich_rast)
+nlyr(sdm_stack)
+
+table(values(hotspot, mat = FALSE), useNA = "ifany")
+table(values(rich_rast, mat = FALSE), useNA = "ifany")
+
+hotspot_check <- values(hotspot, mat = FALSE)
+sum(hotspot_check == 1, na.rm = TRUE) / sum(!is.na(hotspot_check))
+
+hotspot_vals <- values(hotspot, mat = FALSE)
+
+n_hotspot_cells <- sum(hotspot_vals == 1, na.rm = TRUE)
+n_valid_cells <- sum(hotspot_vals %in% c(0, 1))
+
+n_hotspot_cells
+n_valid_cells
+
+n_hotspot_cells / n_valid_cells
+```
+
+
+## dataframe
+```{r}
+#Filling the hotspot cells with geom_raster
+hot_df <- as.data.frame(hotspot, xy = TRUE, na.rm = TRUE)
+colnames(hot_df) <- c("x", "y", "hotspot")
+
+ggplot() +
+  #geom_raster(data = rich_df, aes(x = x, y = y, fill = richness)) +
+  geom_raster(data = hot_df, aes(x = x, y = y, alpha = hotspot), fill = "red") +
+  scale_fill_viridis_c(option = "C", name = "Richness") +
+  scale_alpha_manual(values = c("FALSE" = 0, "TRUE" = 0.95), guide = "none") +
+  coord_equal() +
+  labs(x = "Longitude", y = "Latitude", title = "Invasive species hotspot map") +
+  theme_void()
+
+
+```
+
+## polygon
+```{r polygon}
+# richness raster
+rich_rast 
+
+# threshold: top 10% of non-NA cells
+vals <- values(rich_rast, mat = FALSE)
+vals <- vals[!is.na(vals)]
+thr <- as.numeric(quantile(vals, 0.90, na.rm = TRUE))
+
+# binary hotspot raster
+hotspot_r <- ifel(rich_rast >= thr, 1, NA)
+names(hotspot_r) <- "hotspot"
+
+# convert hotspot raster to polygons: Dissolved polygon(s) outlining all cells where richness meets the threshold
+hotspot_poly <- as.polygons(hotspot_r, dissolve = TRUE, na.rm = TRUE) |>
+  st_as_sf() |>
+  st_make_valid()
+
+
+hotspot_fact <- terra::ifel(hotspot == 1, 1, NA)
+hotspot_fact <- as.factor(hotspot_fact)
+
+plot(hotspot_fact, col = "red", main = "Richness hotspots")
+
+```
+
+
+##overlay protected areas
+
+
+```{r}
+#suit_norm <- rich_rast/1000
+#suit_norm_utm <- project(suit_norm, "EPSG:32719")
+
+freq(hotspot)
+unique(values(hotspot))
+
+habitat_pas <- ggplot() +
+  #geom_spatraster(data = suit_norm_utm) +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = alpha("grey75", 0.5),
+    linewidth = 0.1
+  ) +
+geom_spatraster(data = hotspot) +
+  scale_fill_manual(
+    values = c("1" = "red"),
+    na.value = "transparent",
+    name = NULL,
+    labels = c("Richness hotspot (≥3 species)")
+  ) + 
+  geom_sf(data = pas_union_wgs84,
+          aes(linetype = "Protected areas"),
+          fill = "grey96", color = "steelblue", linewidth = 0.18) +
+geom_sf(
+  data = occ_wgs84,
+  shape = 16,
+  size = 0.35,
+  alpha = 0.45,
+  colour = "black"
+) +
+  scale_color_manual(
+    name   = NULL,
+    values = c("Hotspot area" = "red"),
+    guide  = guide_legend(override.aes = list(linewidth = 0.8))
+  ) +
+  scale_linetype_manual(
+    name   = NULL,
+    values = c("Protected areas" = "solid"),
+    guide  = guide_legend(override.aes = list(color = "steelblue", linewidth = 0.8))
+  ) +
+  coord_sf(expand = FALSE) +
+  #labs(title = "Protected areas and hotspots") +
+  theme_void() +
+  theme(legend.position = "right")
+
+habitat_pas
+
+
+```
+
+
+
+# Stats: occ, suitability, hotspot
+
+```{r}
+crs(hotspot)==crs(occ_wgs84)
+crs(occ_wgs84)==crs(pas_clip_wgs84)
+crs(hotspot)==crs(pas_clip_wgs84)
+
+st_crs(occ_wgs84)$epsg
+st_crs(pas_clip_wgs84)$epsg
+
+crs(occ_v, describe = TRUE)
+crs(pas_v, describe = TRUE)
+
+## 1. Check the vector PA object
+
+crs(pas_union)
+crs(pas_v)
+ext(pas_v)
+
+## 2. Check occurrences
+crs(occ_v)
+ext(occ_v)
+
+## 3. Check the richness raster
+crs(rich_rast)
+ext(rich_rast)
+
+## 4. Check the rasterized PA mask
+global(pas_rast, "sum", na.rm = TRUE)
+freq(pas_rast)
+plot(pas_rast)
+
+```
+
+## area
+
+```{r}
+## Check whether PA polygons overlap each other
+pas_overlaps <- st_is_valid(pas_clip) &
+  lengths(st_overlaps(pas_clip, pas_clip)) > 0
+
+sum(pas_overlaps)
+#19 protected-area polygons overlap another polygon
+#dissolve them before reporting the total protected area
+pas_union <- st_union(pas_clip) |>
+  st_make_valid() |>
+  st_collection_extract("POLYGON") |>
+  st_make_valid()
+
+## UTM version: use only for area
+pas_union_utm <- pas_union
+pas_area_km2 <- as.numeric(sum(st_area(pas_union_utm)) / 1e6)
+chile_area_km2 <- as.numeric(sum(st_area(mainland_utm)) / 1e6)
+pct_chile_protected <- 100 * pas_area_km2 / chile_area_km2
+
+## WGS84 version: use for rasterization and point overlays
+pas_union_wgs84 <- st_transform(pas_union_utm, 4326) |>
+  st_make_valid()
+
+pas_v <- vect(pas_union_wgs84)
+
+crs(pas_v)
+ext(pas_v)
+```
+
+```{r}
+pas_area_sum_km2 <- as.numeric(sum(st_area(pas_clip)) / 1e6)
+pas_area_union_km2 <- as.numeric(sum(st_area(pas_union)) / 1e6)
+
+overlap_area_km2 <- pas_area_sum_km2 - pas_area_union_km2
+
+pas_area_sum_km2
+pas_area_union_km2
+overlap_area_km2
+```
+```{r}
+pas_union_raw <- st_union(pas_clip) |>
+  st_make_valid()
+
+st_geometry_type(pas_union_raw, by_geometry = TRUE) |>
+  table()
+
+pas_union_poly <- st_collection_extract(pas_union_raw, "POLYGON") |>
+  st_make_valid()
+
+area_raw_km2 <- sum(st_area(pas_union_raw)) / 1e6
+area_poly_km2 <- sum(st_area(pas_union_poly)) / 1e6
+
+area_raw_km2
+area_poly_km2
+area_raw_km2 - area_poly_km2
+```
+
+
+## occurrences
+
+How many occurrence records are inside any protected area? each record counted once as the duplicated plygons are dissolved. 
+
+```{r}
+crs(occ_v)==crs(pas_v)
+
+occ_in_pas_vec <- relate(occ_v, pas_v, "intersects")
+
+occ_in_pas <- sum(apply(occ_in_pas_vec, 1, any), na.rm = TRUE)
+pct_occ_in_pas <- 100 * occ_in_pas / nrow(occ_wgs84)
+```
+
+```{r}
+ebird_pa_species_summary <- occ_in_pas %>%
+  group_by(species) %>%
+ summarise(
+    n_records = n(),
+    n_parks = n_distinct(key[!is.na(key)]),
+    .groups = "drop"
+  ) %>% 
+   arrange(desc(n_records), desc(n_parks)) 
+ebird_pa_summary <- occ_in_pas %>%
+  group_by( key) %>%
+  summarise(
+    ebird_records = n(),
+    ebird_species = n_distinct(species),
+    .groups = "drop"
+  ) |> 
+  mutate(ebird_presence = ebird_records > 0)
+sum(ebird_pa_summary$ebird_records)
+n_distinct(ebird_pa_summary$key)
+```
+
+
+
+```{r}
+# pas_clip_wgs841 <- pas_clip_wgs84 |>
+#   st_make_valid() |>
+#   st_buffer(0)
+# 
+# occ_within_pas <- lengths(st_within(occ_wgs84, pas_clip_wgs841))
+# occ_in_pas1 <- sum(occ_within_pas > 0, na.rm = TRUE)
+# pct_occ_in_pas1 <- 100 * occ_in_pas / nrow(occ_wgs84)
+```
+
+## suitability
+
+```{r}
+
+# basic stats
+chile_total_cells <- sum(!is.na(vals))
+chile_any_suitable_cells <- sum(vals > 0, na.rm = TRUE)
+pct_chile_any_suitable <- 100 * chile_any_suitable_cells / chile_total_cells
+
+# An occurrence is counted as within suitable habitat if at least one
+# of the 7 species is predicted present in that cell.
+nlyr(sdm_stack)
+occ_ex <- terra::extract(sdm_stack, occ_v)
+
+# Sum binary layers for each occurrence
+occ_richness <- rowSums(occ_ex[, -1, drop = FALSE], na.rm = TRUE)
+
+occ_in_suitable <- sum(occ_richness > 0, na.rm = TRUE)
+pct_occ_in_suitable <- 100 * occ_in_suitable / nrow(occ_wgs84)
+
+
+```
+
+```{r}
+## Create a binary protected-area mask on the richness-raster grid
+## 1 = grid cell falls within a protected area
+## 0 = grid cell does not fall within a protected area
+pas_mask_rast <- rasterize(
+  pas_v,
+  rich_rast,
+  field = 1,
+  background = 0
+)
+
+## Retain species-richness values only within protected-area cells;
+## cells outside protected areas are set to NA
+richness_in_pas_rast <- mask(
+  rich_rast,
+  pas_mask_rast,
+  maskvalues = 0
+)
+
+## Extract richness values for protected-area cells
+richness_in_pas_vals <- values(richness_in_pas_rast, mat = FALSE)
+
+## Cell-based estimate: proportion of protected-area grid cells
+## suitable for at least one species (richness > 0)
+n_pas_cells <- sum(!is.na(richness_in_pas_vals))
+n_pas_suitable_cells <- sum(richness_in_pas_vals > 0, na.rm = TRUE)
+
+pct_pas_cells_suitable <- 100 * n_pas_suitable_cells / n_pas_cells
+
+## Area-weighted estimate: area of protected-area cells suitable
+## for at least one species
+pas_cell_area_km2 <- cellSize(rich_rast, unit = "km")
+
+suitable_pas_mask_rast <- richness_in_pas_rast > 0
+
+suitable_pas_area_km2 <- global(
+  pas_cell_area_km2 * suitable_pas_mask_rast,
+  "sum",
+  na.rm = TRUE
+)[[1]]
+
+## Proportion of the total protected-area extent that is suitable
+## for at least one species
+pct_pas_area_suitable <- 100 * suitable_pas_area_km2 / pas_area_km2
+```
+
+```{r}
+chile_total_cells1 <- sum(!is.na(vals))
+
+pas_cells_total1 <- sum(!is.na(values(rich_in_pas, mat = FALSE)))
+
+pct_chile_in_pas1 <- 100 * pas_cells_total1 / chile_total_cells1
+pct_chile_in_pas1
+
+pct_chile_protected <- 153188.2 /751570.8 *100
+
+global(pas_rast, "sum", na.rm = TRUE)
+global(pas_rast, "sum", na.rm = TRUE) / chile_total_cells1
+```
+
+## hotspot
+
+```{r}
+freq(hotspot)
+n_hotspot_cells
+freq(hotspots_in_pas)
+n_hotspot_cells_pas
+
+plot(pas_rast)
+plot(hotspot)
+plot(hotspots_in_pas)
+
+# Occurrences within richness hotspots
+occ_hotspot_ex <- terra::extract(hotspot, vect(occ_wgs84))
+occ_in_hotspots <- sum(occ_hotspot_ex[, 2] == 1, na.rm = TRUE)
+pct_occ_in_hotspots <- 100 * occ_in_hotspots / nrow(occ_wgs84)
+
+
+## Hotspots within protected areas
+hotspots_in_pas <- mask(
+  hotspot,
+  pas_rast,
+  maskvalues = 0  #retain hotspot cells where pas_rast is not 0, i.e. where pas_rast == 1 :hotspots within protected areas.
+)
+
+n_hotspot_cells <- global(hotspot, "sum", na.rm = TRUE)[[1]]
+n_hotspot_cells_pas <- global(hotspots_in_pas, "sum", na.rm = TRUE)[[1]]
+
+pct_hotspots_in_pas <- 100 * n_hotspot_cells_pas / n_hotspot_cells
+
+n_hotspot_cells
+n_hotspot_cells_pas
+pct_hotspots_in_pas
+
+# Area-based hotspot overlap
+cell_area_km2 <- cellSize(rich_rast, unit = "km")
+
+hotspot_area_km2 <- global(cell_area_km2 * hotspot, "sum", na.rm = TRUE)[[1]]
+
+hotspot_pas_area_km2 <- global(
+  cell_area_km2 * hotspots_in_pas,
+  "sum",
+  na.rm = TRUE
+)[[1]]
+
+pct_hotspot_area_in_pas <- 100 * hotspot_pas_area_km2 / hotspot_area_km2
+
+hotspot_area_km2
+hotspot_pas_area_km2
+pct_hotspot_area_in_pas
+```
+
+
+
+
+
+## table
+
+
+```{r}
+getwd()
+
+summary_stats <- tibble(
+  n_species = nlyr(sdm_stack),
+  
+  #area
+  chile_area_km2=as.numeric(chile_area_km2),
+  #pas_area_km2 = as.numeric(pas_area_km2),
+  #pas_area_sum_km2 = pas_area_sum_km2,
+  pas_area_km2 = pas_area_union_km2,
+  pas_overlap_area_km2 = overlap_area_km2,
+  pct_chile_protected = as.numeric(pct_chile_protected),
+  pas_cells_n = pas_cells_total,
+  
+  # suitability
+  pct_pas_area_suitable = pct_pas_area_suitable, 
+  pct_pas_cell_suitable = pct_pas_cells_suitable,
+  chile_total_cells = chile_total_cells,
+  chile_any_suitable_cells_pct = pct_chile_any_suitable,
+  
+  # occurrences
+  occurrences_n = nrow(occ_wgs84),
+  occurrences_in_suitable_n = occ_in_suitable,
+  occurrences_in_suitable_pct = pct_occ_in_suitable,
+  occurrences_in_pas_n = occ_in_pas,
+  occurrences_in_pas_pct = pct_occ_in_pas,
+  occurrences_in_hotspots_n = occ_in_hotspots,
+  occurrences_in_hotspots_pct = pct_occ_in_hotspots,
+  
+  #hotspot
+  hotspot_threshold_species = thr,
+  hotspot_cells_n = as.numeric(n_hotspot_cells),
+  hotspot_cells_in_pas_n = as.numeric(n_hotspot_cells_pas),
+  hotspot_cells_in_pas_pct = as.numeric(pct_hotspots_in_pas),
+  hotspot_area_km2 = hotspot_area_km2,
+  hotspot_area_in_pas_km2 = hotspot_pas_area_km2,
+  hotspot_area_in_pas_pct = as.numeric(pct_hotspot_area_in_pas)
+) |> 
+  pivot_longer(cols=everything(), 
+               names_to = "Metric",
+               values_to = "Values")
+
+write.csv(
+  summary_stats,
+  file.path("outputs/aim3_stats_combined_species.csv"),
+  row.names = FALSE
+)
+```
+
+
+# CONAF survey
+
+```{r}
+survey_raw <- read.csv("../Data/Encuesta IEB CONAF_24-09-2026_final_cleaned.csv") 
+
+asp <- readxl::read_excel("../R_SDM/data/CONAF_protected areas.xlsx") %>% 
+  dplyr::select(Region, protected_area, Nombre)
+
+
+survey <- survey_raw %>% 
+   tidyr::extract(
+    bird,
+    into = c("order", "common_name", "scientific_name", "macrozones"),
+    regex = ".*?(.*?)\\s*-\\s*(.*?)\\s*\\((.*?)\\)\\s*,\\s*(.*)"
+  ) %>%
+  mutate(
+    across(c(order, common_name, scientific_name, macrozones), trimws)
+  ) |> 
+   filter(
+          common_name!="Tiuque") 
+
+
+
+survey$scientific_name[survey$scientific_name=="Callipepla califórnica"] <- "Callipepla californica"
+
+
+
+```
+
+## clean park names
+
+```{r}
+# Standardize names if needed
+clean_name <- function(x) {
+  x |>
+    stringr::str_squish() |>
+    stringi::stri_trans_general("Latin-ASCII") |>
+    tolower()
+}
+```
+
+
+
+```{r}
+# parks$Nombre[parks$Nombre=="R.N.Nonguen"] <- "P.N.Nonguen"
+# parks$Nombre[parks$Nombre=="P.N. Juan Fernández"] <- "P.N.Archipielago de Juan Fernandez"
+# parks$Nombre[parks$Nombre=="R.N.Isla Mocha"] <- "R.N.Isla Mocha"   
+# parks$Nombre[parks$Nombre=="R.N.Pampa de Tamarugal"] <- "R.N.Pampa del Tamarugal"   
+# parks$Nombre[parks$Nombre=="R.N.Rio Clarillo"] <- "P.N.Río Clarillo" 
+
+survey$Nombre[survey$Nombre=="R.N.Isla Mocha"] <- "R.N.Isla Mocha"
+parks$Nombre[parks$Nombre=="R.N.Isla Mocha"] <- "R.N.Isla Mocha"
+
+survey$Nombre[survey$Nombre=="P.N. Juan Fernández"] <-"P.N.Juan Fernández"
+parks$Nombre[parks$Nombre=="P.N. Juan Fernández"] <-"P.N.Juan Fernández"
+
+survey$Nombre[survey$Nombre=="P.N.Morro Moreno"] <- "P.N.Morro Moreno"
+parks$Nombre[parks$Nombre=="P.N.Morro Moreno"] <-"P.N.Morro Moreno"
+
+survey$Nombre[survey$Nombre=="M.N.Los Pinguinos"] <- "M.N.Los Pinguinos"
+parks$Nombre[parks$Nombre=="M.N.Los Pinguinos"] <-"M.N.Los Pinguinos"
+
+survey$Nombre[survey$Nombre=="P.N.Bosque Fray Jorge"] <- "P.N.Bosque Fray Jorge"
+parks$Nombre[parks$Nombre=="P.N.Bosque Fray Jorge"] <-"P.N.Bosque Fray Jorge"
+
+survey$Nombre[survey$Nombre=="P.N.Rio Clarillo"] <- "P.N.Río Clarillo"
+survey$protected_area[survey$protected_area=="Parque Nacional Rio Clarillo"] <- "Parque Nacional Río Clarillo"
+parks$Nombre[parks$Nombre=="P.N.Rio Clarillo"] <-"P.N.Río Clarillo"
+
+survey$protected_area[survey$protected_area=="Parque Nacional Lauca"] <- "Parque Nacional Lauca"
+parks$Nombre[parks$Nombre=="P.N.Lauca"] <-"P.N.Lauca"
+
+survey$key <- clean_name(survey$Nombre)
+parks$key <- clean_name(parks$Nombre)
+pas_clip$key <- clean_name(pas_clip$Nombre)
+```
+
+```{r}
+names_survey <- survey |> 
+  select(protected_area)|> 
+  drop_na() |> 
+  distinct()
+names_survey1 <- survey |> 
+  select(protected_area, Nombre, key)|> 
+  drop_na() |> 
+  distinct()
+
+missing_as_key <- anti_join(names_survey, names_survey1)
+missing_as_key
+
+names_snaspe <- pas_clip |> 
+   st_drop_geometry() |>
+  select( Nombre, key) |> 
+  drop_na() |> 
+  distinct()
+
+missing_in_snaspe <- anti_join(
+  names_survey1,
+  names_snaspe,
+  by = "key"
+)
+missing_in_snaspe
+
+missing_in_survey <- anti_join(
+  names_snaspe,
+  names_survey1,
+  by = "key"
+)
+
+missing_in_survey
+
+name_comparison <- full_join(
+  names_survey1 |> rename(Nombre_survey = Nombre),
+  names_snaspe |> rename( Nombre_snaspe = Nombre),
+  by = "key"
+) |>
+  mutate(
+    key_match = !is.na(Nombre_survey) & !is.na(Nombre_snaspe),
+    name_match = Nombre_survey == Nombre_snaspe
+  )
+
+name_comparison
+```
+
+
+## summary
+
+```{r}
+# only responses with presences and removed tiuque (only invasive on Rapa Nui, not in Chile mainland)
+survey_ok <- survey %>% 
+   filter(presence=="Sí", 
+          common_name!="Tiuque")
+```
+
+
+```{r}
+table(survey$protected_area, survey$presence)
+
+conaf_sum <- survey |> 
+  filter(respondent!=81) |> # respondent for Altos de Lircay that said no non-native bird removed as the other  did record non-native birsd
+  mutate(
+    protected_area_clean = str_squish(protected_area),
+    protected_area_clean = str_to_lower(protected_area_clean),
+    bird_presence = if_else(presence=="Sí", "Records present", "No records")) |> 
+  group_by(protected_area_clean, key, presence, bird_presence) |>
+  summarise(
+    n_respondents=n_distinct(respondent),
+    total_records = n(),
+    richness = n_distinct(scientific_name),
+    .groups = "drop"
+  )
+
+n_distinct(conaf_sum$protected_area_clean)
+n_distinct(conaf_sum$protected_area_clean[conaf_sum$bird_presence=="No response"])
+n_distinct(conaf_sum$protected_area_clean[conaf_sum$bird_presence=="No records"])
+n_distinct(conaf_sum$protected_area_clean[conaf_sum$bird_presence=="Records present"])
+range(birds_sum$total_records)
+
+#check
+survey %>%
+  mutate(
+    protected_area_clean = str_squish(protected_area),
+    protected_area_clean = str_to_lower(protected_area_clean)
+  ) %>%
+  filter(protected_area_clean == "parque nacional lauca") %>%
+  select(protected_area_clean, protected_area, key, respondent, presence, scientific_name)
+
+conaf_sum %>%
+  filter(is.na(protected_area))
+
+conaf_sum %>%
+  count(protected_area) %>%
+  filter(n > 1)
+
+conaf_sum %>%
+  group_by(protected_area_clean) %>%
+  filter(n() > 1) %>%
+  arrange(protected_area_clean)
+
+conaf_sum %>%
+  mutate(
+    protected_area_clean = str_squish(protected_area),
+    protected_area_clean = str_to_lower(protected_area_clean)
+  ) %>%
+  count(protected_area_clean) %>%
+  filter(n > 1)
+
+conaf_sum1 <- survey %>%
+  mutate( 
+    protected_area_clean = str_squish(protected_area),
+    protected_area_clean = str_to_lower(protected_area_clean),
+    bird_presence = if_else(
+      presence == "Sí",
+      "Records present",
+      "No records"
+    )
+  ) %>%
+  group_by(protected_area_clean) %>%
+  summarise(
+    n_respondents = n_distinct(respondent),
+    n_keys = n_distinct(protected_area_clean),
+    any_presence = any(bird_presence == "Records present"),
+    bird_presence = if_else(
+      any_presence,
+      "Records present",
+      "No records"
+    ),
+    total_records = n(),
+    richness = n_distinct(scientific_name),
+    conflicting_responses = n_distinct(bird_presence) > 1,
+    .groups = "drop"
+  )
+
+#plot_df
+plot_df <- survey %>%
+  mutate(    protected_area_clean = str_squish(protected_area),
+    protected_area_clean = str_to_lower(protected_area_clean)) |> 
+   filter(respondent!=81) |> 
+  group_by(scientific_name) %>%
+  summarise(
+    n_records = n(),
+    n_parks = n_distinct(protected_area_clean[!is.na(protected_area_clean)]),
+    .groups = "drop"
+  ) %>% 
+  left_join(select(species_master, species, scientific_name)) %>% 
+   arrange(desc(n_records), desc(n_parks))  %>%
+  dplyr::select(scientific_name, species, n_records, n_parks) %>%
+  pivot_longer(
+    cols = c(n_records, n_parks),
+    names_to = "metric",
+    values_to = "value"
+  ) %>% 
+  mutate(species = reorder(species, value)) #%>% 
+  #filter(!species %in% c("Red-crested cardinal", "Red-fronted parrot"))  # for Neobiota
+
+```
+
+
+
+```{r}
+# response rate
+n_distinct(survey$protected_area)
+n_distinct(asp$protected_area)
+
+response_rate <- n_distinct(survey$protected_area)/n_distinct(asp$protected_area)*100
+
+
+# invasive bird presence vs absence
+survey_parks <- survey |> 
+  group_by(presence) |> 
+  summarise(n_distinct(protected_area))
+
+table(survey$protected_area, survey$presence)
+
+
+
+
+
+# parks
+n_distinct(survey$protected_area)
+n_distinct(survey_ok$protected_area)
+
+
+
+#regions
+survey_region <- asp %>% full_join(survey)
+
+"Parque Nacional Desierto Florido"=="Parque Nacional Desierto Florido"
+"Santuario de la Naturaleza río Cruces y Chorocamayo"=="Santuario de la Naturaleza río Cruces y Chorocamayo"
+
+
+
+# respondents
+
+## number of responses with presence of invasive birds 
+n_distinct(survey$respondent)
+n_distinct(survey_ok$respondent)
+
+## only presences and no tiuque
+no.respondents <- survey %>% 
+   group_by(respondent) %>% slice(1) %>% 
+   filter(presence=="Sí", 
+          common_name!="Tiuque") # question was not clear (respondents said no when the observation was outside the park)
+```
+
+
+```{r}
+length(survey_ok$common_name)
+
+species_sum <- survey_ok %>%
+  group_by(scientific_name) %>%
+  summarise(
+    n_records = n(),
+    n_parks = n_distinct(protected_area[!is.na(protected_area)]),
+    .groups = "drop"
+  ) %>% 
+  left_join(select(species_master, species, scientific_name)) %>% 
+   arrange(desc(n_records), desc(n_parks)) 
+
+
+plot_df <- species_sum %>%
+  dplyr::select(scientific_name, species, n_records, n_parks) %>%
+  pivot_longer(
+    cols = c(n_records, n_parks),
+    names_to = "metric",
+    values_to = "value"
+  ) %>% 
+  mutate(species = reorder(species, value)) #%>% 
+  #filter(!species %in% c("Red-crested cardinal", "Red-fronted parrot"))  # for Neobiota
+
+
+
+
+
+```
+
+## plot
+
+
+
+### silhouettes
+
+```{r}
+cm_vec <- get_phylopic(uuid = "3b3dcd4b-9ba3-4fc9-8eca-570fda3f96d2", format = "vector") # vector format
+mr_vec <- get_phylopic(uuid = "5a53db13-54e9-44ee-a50b-7eb50348006e", format = "vector") # vector format
+pd_vec <- get_phylopic(uuid = "3a4cdd72-e553-40ad-838e-3b23037b2010", format = "vector") # vector format
+ph_vec <- get_phylopic(uuid = "545dd922-dde1-46f6-a6b0-e5b9dca73232", format = "vector") # vector format
+cc_vec <- get_phylopic(uuid = "3aa99b79-e9ed-4773-a372-7741febaa14a", format = "vector") # vector format
+cl_vec <- get_phylopic(uuid = "966eed5e-b869-41b4-8de7-32286ae3656a", format = "vector") # vector format
+
+
+img_df <- tibble(
+  scientific_name = c("Cairina moschata","Molothrus rufoaxillaris", 
+                      "Passer domesticus", "Phasianus colchicus",
+                      "Columba livia", "Callipepla californica"), 
+                      
+                      # "Myiopsitta monachus", 
+                      # "Paroaria coronata", "Psittacara erythrogenys"),
+  species = c("Muscovy duck", "Screaming cowbird", 
+              "House sparrow", "Ring-necked pheasant", 
+              "Rock pigeon", "California quail"),
+  x = c(12, 13, 43, 10, 30, 47),
+  y = c(5, 6, 9, 3, 7,8),
+  img = list(cm_vec, mr_vec, pd_vec, ph_vec, cl_vec, cc_vec)  # replace with your actual silhouette objects
+)
+
+```
+
+
+```{r}
+
+
+p <- ggplot(plot_df, aes(x = value, y = species, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
+    geom_phylopic(
+                  data = img_df,
+                  aes(x = x, y = species, img = img),
+                  height = 0.75,
+                  #color = "purple",
+                  inherit.aes = FALSE
+  ) +
+  scale_fill_manual(
+    values = c("#004D40", "steelblue"),
+    name = NULL,
+    labels = c("n_records" = "Total records", 
+               "n_parks" = "Parks occupied")
+  ) +
+  labs(
+    x = "Number of records",
+    y = NULL
+  ) +
+  theme_classic(base_size = 14) +
+  theme(
+    legend.position = "bottom",
+    axis.text.y = element_text(size = 14),
+    axis.text.x = element_text(size = 12),
+    axis.title = element_text(size = 14),
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 12)
+  ) 
+
+
+p
+
+ggsave(
+  filename = "niche results_neobiota/CONAF_results.pdf",
+  plot = p,
+  #width = 4,
+  #height = 4.4,
+  #units = "in",
+  device = cairo_pdf
+)
+
+```
+
+
+
+
+
+## Map occurrences and SNAPSE
+
+
+```{r}
+
+survey_ok$key <- clean_name(survey_ok$Nombre)
+parks$key <- clean_name(parks$Nombre)
+
+# Summarise survey data
+birds_sum <- survey_ok |>
+  group_by(protected_area, key) |>
+  summarise(
+    total_records = n(),
+    richness = n_distinct(scientific_name),
+    .groups = "drop"
+  )
+
+# Join survey summary to protected areas
+pas_sum <- pas_clip |>
+  left_join(birds_sum, by = "key")
+
+# Create one point per protected area for bubble plotting
+pas_pts <- st_point_on_surface(pas_sum)
+
+# Keep only records with data
+pas_pts2 <- pas_pts |>
+  filter(!is.na(total_records), !is.na(richness))
+
+map_survey <- ggplot() +
+  geom_sf(data = pas_clip, fill = "grey96", color = "steelblue", linewidth = 0.18) +
+  geom_sf(
+    data = pas_pts2,
+    aes(color = total_records, size = richness),
+    alpha = 0.92
+  ) +
+  geom_sf(data = mainland_utm, fill = NA, color = "grey25", linewidth = 0.35) +
+  scale_color_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+    breaks = pretty_breaks(5),
+    name = "Total records"
+  ) +
+  scale_size_continuous(
+    range = c(2, 7),
+    breaks = pretty_breaks(5),
+    name = "Richness"
+  ) +
+  coord_sf(expand = FALSE) +
+  labs(x = NULL, y = NULL, title = "Survey richness and total records") +
+  theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.major = element_line(color = "grey90", linewidth = 0.2),
+    panel.grid.minor = element_blank(),
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(face = "bold"),
+    legend.background = element_rect(fill = alpha("white", 0.85), color = NA)
+  )
+
+map_survey
+```
+##Map presence/absence snaspe
+```{r}
+
+
+# Summarise survey data
+birds_sum <- survey_ok |>
+  group_by(protected_area, key) |>
+  summarise(
+    total_records = n(),
+    richness = n_distinct(scientific_name),
+    .groups = "drop"
+  )
+
+birds_sum %>%
+  filter(is.na(protected_area))
+
+birds_sum %>%
+  count(protected_area) %>%
+  filter(n > 1)
+
+birds_sum %>%
+  group_by(protected_area) %>%
+  filter(n() > 1) %>%
+  arrange(protected_area)
+
+# Join survey summary to all protected areas
+pas_sum <- pas_clip |>
+  left_join(birds_sum, by = "key") |>
+  mutate(
+    bird_presence = case_when(
+      !is.na(total_records) & total_records > 0 ~ "Present",
+      TRUE ~ "NA"
+    ),
+    bird_presence = factor(
+      bird_presence,
+      levels = c("NA", "Present")
+    )
+  )
+
+# One point per surveyed protected area for bubble plotting
+pas_pts <- st_point_on_surface(pas_sum) |>
+  filter(
+    bird_presence == "Present",
+    !is.na(total_records),
+    !is.na(richness)
+  )
+
+map_survey_pres <- ggplot() +
+  # All protected areas, colour-coded by survey status
+  geom_sf(
+    data = pas_sum,
+    aes(fill = bird_presence, 
+        colour = bird_presence),
+    linewidth = 0.15
+  ) +
+  # Survey intensity and richness for surveyed parks
+  # geom_sf(
+  #   data = pas_pts,
+  #   aes(colour = total_records, size = richness),
+  #   alpha = 0.85
+  # ) +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = alpha("grey75", 0.5),
+    linewidth = 0.1
+  ) +
+  scale_fill_manual(
+    name = "Non-native\nbird presence",
+    values = c(
+      "NA" = "steelblue",
+      "Present" = "lightgoldenrod1"
+    ),
+    breaks = c("NA", "Present")
+  ) +
+    scale_colour_manual(
+    name = "Non-native\nbird presence",
+    values = c(
+      "NA" = "steelblue",
+      "Present" = "lightgoldenrod1"
+    ),
+    breaks = c("NA", "Present")
+  ) +
+  # scale_colour_viridis_c(
+  #   option = "magma",
+  #   direction = 1,
+  #   begin = 0.98,
+  #   end = 0.12,
+  #   breaks = pretty_breaks(5),
+  #   name = "Total records"
+  # ) +
+  # scale_size_continuous(
+  #   range = c(2, 7),
+  #   breaks = pretty_breaks(5),
+  #   name = "Survey richness"
+  # ) +
+  # guides(
+  #   fill = guide_legend(order = 1, override.aes = list(linewidth = 0.2)),
+  #   colour = guide_colourbar(order = 2, title.position = "top"),
+  #   size = guide_legend(order = 3, title.position = "top")
+  # ) +
+  coord_sf(expand = FALSE) +
+  theme_void(base_size = 11) +
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(face = "bold")
+  )
+
+map_survey_pres
+```
+## Map all snaspe
+```{r}
+# Summarise survey data
+birds_sum <- survey |> 
+  mutate(bird_presence = if_else(presence=="Sí", "Records present", "No records")) |> 
+  group_by(protected_area, key, bird_presence) |>
+  summarise(
+    total_records = n(),
+    richness = n_distinct(scientific_name),
+    .groups = "drop"
+  )
+glimpse(birds_sum)
+
+n_distinct(birds_sum$protected_area)
+n_distinct(birds_sum$protected_area[birds_sum$bird_presence=="No response"])
+n_distinct(birds_sum$protected_area[birds_sum$bird_presence=="No records"])
+n_distinct(birds_sum$protected_area[birds_sum$bird_presence=="Records present"])
+range(birds_sum$total_records)
+
+pas_sum <- pas_clip |>
+  left_join(birds_sum, by = "key") 
+
+pas_sum$bird_presence[is.na(pas_sum$bird_presence)] <- "No response"
+pas_sum$total_records[pas_sum$bird_presence=="No records"] <- 0
+pas_sum$richness[pas_sum$bird_presence=="No records"] <- 0
+
+# Join survey summary to all protected areas
+pas_sum$bird_presence = factor(pas_sum$bird_presence,
+      levels = c("No response", "No records", "Records present"))
+
+# One point per surveyed protected area for bubble plotting
+pas_pts <- st_point_on_surface(pas_sum) |>
+  filter(
+    bird_presence == "Records present",
+    !is.na(total_records),
+    !is.na(richness)
+  )
+
+map_survey_conaf <- ggplot() +
+    # Survey intensity and richness for surveyed parks
+  geom_sf(
+    data = pas_pts,
+    aes(colour = richness, size = total_records),
+    alpha = 0.85
+  ) +
+  # All protected areas, colour-coded by survey status
+  geom_sf(
+    data = pas_sum,
+    aes(fill = bird_presence 
+        ),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = alpha("grey75", 0.5),
+    linewidth = 0.1
+  ) +
+scale_fill_manual(
+  name = "Non-native\nbird presence",
+  values = c(
+    "No response" = "#12233d", #"#0072B2"
+    "No records" =  "#009E73",
+    "Records present" = "#56B4E9"  )
+) +
+  scale_colour_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+    breaks = pretty_breaks(5),
+    name = "Species richness"
+  ) +
+  # scale_size_continuous(
+  #   range = c(1, 3.5),
+  #   breaks = 1:11,
+  #   name = "Survey records"
+  # ) +
+  scale_size_area(
+  max_size = 5,
+  breaks = c(1, 3, 5, 7, 9, 11),
+  name = "Survey records"
+) +
+  guides(
+    fill = guide_legend(order = 1, override.aes = list(linewidth = 0.2)),
+    colour = guide_colourbar(order = 2, title.position = "top"),
+    size = guide_legend(order = 3, title.position = "top")
+  ) +
+  coord_sf(expand = FALSE) +
+  theme_void(base_size = 10) +
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(face = "bold")
+  )
+
+map_survey_conaf 
+
+
+
+```
+# eBird and CONAF agreement
+
+## prepare eBird
+```{r prepare eBird}
+library(sf)
+library(dplyr)
+library(yardstick)
+
+names(pas_clip)
+crs(pas_clip)
+
+pas_clip$key <- clean_name(pas_clip$Nombre)
+
+pas_analysis <- pas_clip %>%
+  st_transform(4326) %>%
+  st_make_valid() %>%
+  mutate(pa_id = row_number(),
+    pa_name_clean = str_squish(tolower(coalesce(Nombre, "unnamed"))))
+
+nrow(pas_analysis)
+length(unique(pas_analysis$pa_id))
+
+occ_sf <- st_as_sf(occ_wgs84)
+
+st_crs(pas_analysis) == st_crs(occ_sf)
+
+## Keep only occurrences that intersect a protected area
+occ_in_pas <- st_join(
+  occ_sf,
+  pas_analysis %>% select(pa_id, pa_name_clean, key),
+  join = st_intersects,
+  left = FALSE
+)
+occ_in_pas %>%
+  #filter(key == "p.n.bernardo ohiggins") %>%
+  select(geometry) %>%
+  plot()
+
+#check
+pas_with_occ <- pas_analysis %>%
+  select(pa_id, pa_name_clean, key) %>%
+  filter(pa_id %in% unique(occ_in_pas$pa_id))
+
+plot(st_geometry(pas_with_occ), border = "grey40")
+
+plot(
+  st_geometry(occ_in_pas),
+  add = TRUE,
+  pch = 1,
+  col = alpha("red", 0.5)
+)
+
+# summarize
+ebird_pa_species_summary <- occ_in_pas %>%
+  group_by(species) %>%
+ summarise(
+    n_records = n(),
+    n_parks = n_distinct(key[!is.na(key)]),
+    .groups = "drop"
+  ) %>% 
+   arrange(desc(n_records), desc(n_parks)) 
+ebird_pa_summary <- occ_in_pas %>%
+  group_by( key) %>%
+  summarise(
+    ebird_records = n(),
+    ebird_species = n_distinct(species),
+    .groups = "drop"
+  ) |> 
+  mutate(ebird_presence = ebird_records > 0)
+sum(ebird_pa_summary$ebird_records)
+n_distinct(ebird_pa_summary$key)
+
+# all parks 
+parks_with_ebird_records <- c(ebird_pa_summary$key)
+
+pas_ebird <- pas_analysis |> 
+  mutate(ebird_presence = if_else(key %in% parks_with_ebird_records, "presence", "no record")) |> 
+  drop_na(key)
+glimpse(pas_ebird)
+
+# 
+# ebird_pa_complete <- pas_analysis %>%
+#   st_drop_geometry() %>%
+#   select(pa_id, pa_name_clean, key) %>%
+#   left_join(ebird_pa_summary, by = c("pa_id", "pa_name_clean", "key")) %>%
+#   mutate(
+#     ebird_records = replace_na(ebird_records, 0),
+#     ebird_species = replace_na(ebird_species, 0),
+#     ebird_presence = ebird_records > 0
+#   )
+
+# pas_analysis %>%
+#   st_drop_geometry() %>%
+#   count(pa_name_clean) %>%
+#   filter(n > 1)
+# 
+# 
+# pas_clip %>%
+#   filter(key == "p.n.bernardo ohiggins") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "p.n.nahuelbuta") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "p.n.pan de azucar") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "p.n.volcan isluga") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "p.n.yendegaia") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "r.n.alacalufes") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "r.n.los flamencos") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "r.n.malleco") %>%
+#   select(geometry) %>%
+#   plot()
+# pas_clip %>%
+#   filter(key == "r.n.pampa de tamarugal") %>%
+#   select(geometry) %>%
+#   plot()
+
+
+```
+duble check
+```{r}
+occ_sf <- occ_sf %>%
+  mutate(record_id = row_number())
+
+occ_in_pas <- st_join(
+  occ_sf,
+  pas_analysis %>%
+    select(pa_id, pa_name_clean, key),
+  join = st_intersects,
+  left = FALSE
+)
+
+ebird_pa_summary <- occ_in_pas %>%
+  group_by(key) %>%
+  summarise(
+    ebird_records = n_distinct(record_id),
+    ebird_species = n_distinct(species),
+    .groups = "drop"
+  )
+
+# Records matched to more than one protected-area polygon
+n_matches_per_record <- occ_in_pas %>%
+  st_drop_geometry() %>%
+  count(record_id, name = "n_matching_parks")
+
+n_matches_per_record %>%
+  count(n_matching_parks)
+
+# Duplicated occurrence records caused by overlaps
+sum(n_matches_per_record$n_matching_parks > 1)
+
+# Unique occurrence records inside at least one PA
+n_distinct(occ_in_pas$record_id)
+
+# Number of matched point-polygon pairs
+nrow(occ_in_pas)
+
+sum(ebird_pa_summary$ebird_records)
+n_distinct(ebird_pa_summary$key)
+
+pas_ebird %>%
+  st_drop_geometry() %>%
+  group_by(key) %>%
+  summarise(
+    n_polygons = n(),
+    ebird_presence = first(ebird_presence),
+    .groups = "drop"
+  ) %>%
+  count(ebird_presence)
+
+# Number of unique protected areas with eBird records
+pas_ebird %>%
+  st_drop_geometry() %>%
+  filter(ebird_presence == "presence") %>%
+  summarise(n_parks = n_distinct(key))
+
+# Number of polygon rows marked as presence
+pas_ebird %>%
+  st_drop_geometry() %>%
+  filter(ebird_presence == "presence") %>%
+  nrow()
+```
+
+
+
+```{r}
+pas_by_name <- pas_clip %>%
+  filter(!is.na(key)) %>%
+  group_by(key) %>%
+  summarise(geometry = st_union(geometry), .groups = "drop") %>%
+  st_make_valid()
+
+pas_by_name %>%
+  filter(key == "p.n.bernardo ohiggins") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "p.n.nahuelbuta") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "p.n.pan de azucar") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "p.n.volcan isluga") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "p.n.yendegaia") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "r.n.alacalufes") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "r.n.los flamencos") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "r.n.malleco") %>%
+  select(geometry) %>%
+  plot()
+pas_by_name %>%
+  filter(key == "r.n.pampa de tamarugal") %>%
+  select(geometry) %>%
+  plot()
+
+```
+
+
+## prepare CONAF
+```{r}
+parks_with_conaf_records <- c(conaf_sum$key[conaf_sum$bird_presence=="Records present"])
+parks_no_conaf_records <- c(conaf_sum$key[conaf_sum$bird_presence=="No records"])
+
+pas_conaf <- pas_analysis|> 
+  mutate(conaf_presence = if_else(key %in% parks_with_conaf_records, "presence", 
+                                  if_else(key %in% parks_no_conaf_records, "no record", "no response"))) |> 
+  drop_na(key)
+glimpse(pas_conaf)
+
+table(pas_conaf$conaf_presence)
+```
+
+
+```{r}
+
+# birds_sum <- survey |> 
+#   mutate(bird_presence = if_else(presence=="Sí", "Records present", "No records")) |> 
+#   group_by(protected_area, key, bird_presence) |>
+#   summarise(
+#     total_records = n(),
+#     richness = n_distinct(scientific_name),
+#     .groups = "drop"
+#   )
+# 
+# range(birds_sum$total_records)
+# 
+# 
+# pas_sum <- pas_clip |>
+#     st_transform(4326) %>%
+#   st_make_valid() %>%
+#   left_join(birds_sum, by = "key") 
+# 
+# sort(unique(trimws(tolower(pas_sum$key))))
+# 
+# conaf_sum <- survey |> 
+#   mutate(bird_presence = if_else(presence=="Sí", "Records present", "No records")) |> 
+#   group_by(protected_area, key, bird_presence) |>
+#   summarise(
+#     total_records = n(),
+#     richness = n_distinct(scientific_name),
+#     .groups = "drop"
+#   ) |> 
+#   drop_na(key) |> 
+#   group_by(key) |> 
+#   slice(1) |> 
+#   ungroup()
+
+
+
+
+# pas_sum <- pas_clip |>
+#   left_join(conaf_sum, by = "key") 
+# 
+# pas_sum$bird_presence[is.na(pas_sum$bird_presence)] <- "No response"
+# pas_sum$total_records[pas_sum$bird_presence=="No records"] <- 0
+# pas_sum$richness[pas_sum$bird_presence=="No records"] <- 0
+# 
+# # Join survey summary to all protected areas
+# pas_sum$bird_presence = factor(pas_sum$bird_presence,
+#       levels = c("No response", "No records", "Records present"))
+# 
+# 
+# conaf_pa <- pas_sum %>%
+#   st_drop_geometry() %>%
+#   select(key, protected_area, bird_presence, total_records, richness)
+# 
+# conaf_pa <- conaf_pa %>%
+#   group_by(key, protected_area) |> 
+#   slice(1) |> 
+#   rename(
+#     conaf_presence = bird_presence,
+#     conaf_records = total_records,
+#     conaf_richness = richness
+#   )
+# 
+# conaf_key <- pas_sum %>%
+#   st_drop_geometry() %>%
+#   select(key, protected_area, bird_presence, total_records, richness) |> 
+#   group_by(key) |> 
+#   slice(1) |> 
+#   rename(
+#     conaf_presence = bird_presence,
+#     conaf_records = total_records,
+#     conaf_richness = richness
+#   )
+```
+
+## combine  
+
+```{r}
+
+pas_ebird %>%
+  filter(ebird_presence == "presence") %>%
+  summarise(n = n_distinct(key))
+
+pas_ebird %>%
+  filter(ebird_presence == "presence") %>%
+  nrow()
+
+pas_ebird_park <- pas_ebird %>%
+  st_drop_geometry() %>%
+  group_by(key) %>%
+  summarise(
+    ebird_presence = first(ebird_presence),
+    n_polygons = n(),
+    .groups = "drop"
+  )
+
+
+pas_combined_spatial <- pas_ebird %>%
+  left_join(
+    pas_conaf %>%
+      st_drop_geometry() %>%
+      select(key, conaf_presence),
+    by = "key"
+  )
+
+class(pas_combined_spatial)
+nrow(pas_combined_spatial)   # expected: 121
+glimpse(pas_combined_spatial)
+```
+
+```{r}
+pas_combined_df <- pas_ebird_park %>%
+  left_join(
+    pas_conaf %>%
+      st_drop_geometry() %>%
+      select(key, conaf_presence),
+    by = "key"
+  ) %>%
+  mutate(
+    ebird_presence_binary = ebird_presence == "presence",
+    conaf_presence_binary = conaf_presence == "presence",
+    ebird_presence_factor = factor(
+      ebird_presence_binary,
+      levels = c(FALSE, TRUE),
+      labels = c("Not observed", "Observed")
+    ),
+    conaf_presence_factor = factor(
+      conaf_presence_binary,
+      levels = c(FALSE, TRUE),
+      labels = c("Not observed", "Observed")
+    )
+  )
+
+#write.csv(pas_combined_df, "outputs/pa_agreement_v1.csv")
+```
+
+
+
+```{r}
+# ebird_pa_table <- ebird_pa_complete %>%
+#   #select(-pa_name_clean) |> 
+#   st_drop_geometry()
+# 
+# conaf_key_table <- conaf_key %>%
+#   st_drop_geometry()
+# 
+# pa_comparison <- ebird_pa_table %>%
+#   left_join(conaf_key_table, by = "key") %>%
+#   mutate(
+#     conaf_presence_binary = conaf_presence == "Records present",
+#     ebird_presence_binary = ebird_presence
+#   ) |> 
+#   select(-geometry)
+# 
+# pa_comparison_clean <- pa_comparison %>%
+#   filter(!is.na(conaf_presence_binary)) %>%
+#   mutate(
+#     conaf_presence_factor = factor(
+#       conaf_presence_binary,
+#       levels = c(FALSE, TRUE),
+#       labels = c("Absent", "Present")
+#     ),
+#     ebird_presence_factor = factor(
+#       ebird_presence_binary,
+#       levels = c(FALSE, TRUE),
+#       labels = c("Absent", "Present")
+#     )
+#   ) |> 
+#   group_by(key) |> 
+#   slice(1) |> 
+#   drop_na(key) |> 
+#   ungroup()
+# 
+# names(pa_comparison_clean)
+# 
+# write.csv(pa_comparison_clean, "outputs/pa_agreement.csv")
+```
+
+
+##assess agreement
+
+```{r}
+#pas_combined_df <- read.csv("outputs/pa_agreement_v1.csv")
+
+pas_combined_park <- pas_combined_df %>%
+  group_by(key) %>%
+  summarise(
+    ebird_presence = first(ebird_presence),
+    conaf_presence = first(conaf_presence),
+    n_polygons = n(),
+    .groups = "drop"
+  )
+
+pas_confmat_df <- pas_combined_park %>%
+  mutate(
+    conaf_presence_factor = factor(
+      conaf_presence == "presence",
+      levels = c(FALSE, TRUE),
+      labels = c("Not observed", "Observed")
+    ),
+    ebird_presence_factor = factor(
+      ebird_presence == "presence",
+      levels = c(FALSE, TRUE),
+      labels = c("Not observed", "Observed")
+    )
+  ) %>%
+  filter(conaf_presence != "no response")
+
+pas_confmat_df %>%
+  count(conaf_presence, ebird_presence)
+
+sum(is.na(pas_confmat_df$conaf_presence))
+sum(is.na(pas_confmat_df$ebird_presence))
+
+sum(
+  is.na(pas_confmat_df$conaf_presence) |
+  is.na(pas_confmat_df$ebird_presence)
+)
+
+
+conf_mat <- yardstick::conf_mat(
+  pas_confmat_df,
+  truth = conaf_presence_factor,
+  estimate = ebird_presence_factor
+)
+
+conf_mat
+```
+
+
+```{r}
+
+true_positive <- conf_mat$table["Observed", "Observed"]
+true_negative <- conf_mat$table["Not observed", "Not observed"]
+
+# eBird says Observed, but CONAF says No records
+false_positive <- conf_mat$table["Observed", "Not observed"]
+
+# CONAF says Observed, but eBird says Not observed
+false_negative <- conf_mat$table["Not observed", "Observed"]
+
+true_positive
+true_negative
+false_positive
+false_negative
+
+confusion_summary <- tibble::tribble(
+  ~Category, ~Definition, ~Count,
+  "True positive", "CONAF record and eBird record", true_positive,
+  "True negative", "CONAF not observed and eBird not observed", true_negative,
+  "False positive", "CONAF not observed but eBird observed", false_positive,
+  "False negative", "CONAF observed but eBird not observed", false_negative
+)
+
+print(conf_mat)
+
+cells <- conf_mat$table
+
+true_positive   <- cells["Observed", "Observed"]
+true_negative   <- cells["Not observed", "Not observed"]
+false_positive  <- cells["Observed", "Not observed"]
+false_negative  <- cells["Not observed", "Observed"]
+
+c(
+  TP = true_positive,
+  TN = true_negative,
+  FP = false_positive,
+  FN = false_negative
+)
+
+confusion_summary
+
+write.csv(confusion_summary, "CONAF survey/agreement_table_v1.csv")
+
+sum(confusion_summary$Count)
+```
+| Cell | Meaning                      | Classification |
+| ---- | ---------------------------- | -------------- |
+| a    | CONAF absent, eBird absent   | True negative  |
+| b    | CONAF absent, eBird present  | False positive |
+| c    | CONAF present, eBird absent  | False negative |
+| d    | CONAF present, eBird present | True positive  |
+
+
+
+
+```{r}
+levels(pas_confmat_df$conaf_presence_factor)
+levels(pas_confmat_df$ebird_presence_factor)
+
+pa_agreement_metrics <- yardstick::metric_set(
+  yardstick::accuracy,
+  yardstick::kap,
+  yardstick::sens,
+  yardstick::spec,
+  yardstick::precision,
+  yardstick::recall
+)
+
+pa_agreement <- pa_agreement_metrics(
+  pas_confmat_df,
+  truth = conaf_presence_factor,
+  estimate = ebird_presence_factor,
+  event_level = "second"
+) 
+
+pa_agreement_table <- pa_agreement_metrics(
+  pas_confmat_df,
+  truth = conaf_presence_factor,
+  estimate = ebird_presence_factor,
+  event_level = "second"
+)  |>
+  mutate(
+    .estimate = round(.estimate, 2)
+  )
+
+write.csv(pa_agreement_table, "CONAF survey/agreement_metrics_v1.csv")
+```
+
+
+| Metric               | Meaning                                                    |
+| -------------------- | ---------------------------------------------------------- |
+| Accuracy             | Proportion of parks where eBird and CONAF agree            |
+| Kappa                | Agreement beyond chance                                    |
+| Sensitivity / recall | Of CONAF-positive parks, proportion also detected by eBird |
+| Specificity          | Of CONAF-negative parks, proportion also negative in eBird |
+| Precision            | Of eBird-positive parks, proportion also CONAF-positive    |
+
+
+## disagreement
+```{r}
+disagreement_parks <- pas_combined_df %>%
+  filter(
+    conaf_presence_factor != ebird_presence_factor
+  ) %>%
+  mutate(
+    disagreement_type = case_when(
+      conaf_presence_factor == "Absent" & ebird_presence_factor == "Present" ~
+        "False positive: eBird only",
+      conaf_presence_factor == "Present" & ebird_presence_factor == "Absent" ~
+        "False negative: CONAF only"
+    )
+  ) 
+
+disagreement_parks %>%
+  select(
+    pa_id,
+    key,
+    conaf_presence_factor,
+    ebird_presence_factor,
+    disagreement_type
+  )
+```
+
+## plot
+```{r}
+library(ggplot2)
+
+pa_agreement_map <- pas_combined_spatial %>%
+   mutate(
+    conaf_presence_binary = conaf_presence == "presence",
+    ebird_presence_binary = ebird_presence == "presence",
+    conaf_presence_factor = factor(
+      conaf_presence_binary,
+      levels = c(FALSE, TRUE),
+      labels = c("Not observed", "Observed")
+    ),
+    ebird_presence_factor = factor(
+      ebird_presence_binary,
+      levels = c(FALSE, TRUE),
+      labels = c("Not observed", "Observed")
+      ),
+    agreement = case_when(
+      conaf_presence_factor == "Observed" & ebird_presence_factor == "Observed" ~
+        "Both observed",
+      conaf_presence_factor == "Not observed" & ebird_presence_factor == "Not observed" ~
+        "Both not observed",
+      conaf_presence_factor == "Not observed" & ebird_presence_factor == "Observed" ~
+        "eBird only" , #(false positive)"
+      conaf_presence_factor == "Observed" & ebird_presence_factor == "Not observed" ~
+        "CONAF only" #(false negative)
+    )
+  ) |> 
+  drop_na(agreement)
+
+table(pa_agreement_map$agreement)
+
+ggplot(pa_agreement_map) +
+  geom_sf(aes(fill = agreement), colour = "grey90", linewidth = 0.15) +
+  scale_fill_manual(
+    name = "eBird–CONAF agreement",
+    values = c(
+      "Both observed" = "#1b7837",
+      "Both not observed" = "#f0f0f0",
+      "eBird only" = "#e08214",
+      "CONAF only" = "#762a83"
+    ),
+    na.value = "grey85"
+  ) +
+  theme_void()
+
+
+pa_agreement_map %>%
+  filter(agreement == "Both observed") %>%
+  select(geometry) %>%
+  plot()
+
+pa_agreement_map %>%
+  filter(agreement == "Both not observed") %>%
+  select(geometry) %>%
+  plot()
+
+pa_agreement_map %>%
+  filter(agreement == "eBird only") %>%
+  select(geometry) %>%
+  plot()
+
+pa_agreement_map %>%
+  filter(agreement == "CONAF only") %>%
+  select(geometry) %>%
+  plot()
+```
+
+# Rank protected areas
+
+```{r}
+library(dplyr)
+library(sf)
+
+pas_priority <- pas_combined %>%
+  mutate(
+    occ_density = n_ebird_occ / st_area_sh,
+    habitat_prop = suitable_habitat_area / st_area_sh,
+    hotspot_prop = richness_hotspot_area / st_area_sh
+  ) %>%
+  mutate(
+    occ_rank = percent_rank(occ_density),
+    habitat_rank = percent_rank(habitat_prop),
+    hotspot_rank = percent_rank(hotspot_prop),
+    priority_score = (occ_rank + habitat_rank + hotspot_rank) / 3
+  ) %>%
+  arrange(desc(priority_score))
+
+priority_score = 0.4 * occ_rank +
+  0.4 * habitat_rank +
+  0.2 * hotspot_rank
+
+top_priority <- pas_priority %>%
+  slice_max(priority_score, n = 20)
+
+plot(st_geometry(pas_priority), border = "grey80")
+plot(st_geometry(top_priority), add = TRUE, col = "red", border = NA)
+```
+
+
+
+# Final map figure
+## prepare map layers
+```{r}
+crs(mainland_sf)
+crs(mainland_utm)
+crs(rich_rast)
+crs(hotspot_poly)
+crs(pas_union_wgs84)
+crs(pas_pts)
+crs(pas_sum)
+crs(pa_agreement_map)
+```
+
+```{r}
+map_crs <- st_crs(mainland_sf)  # EPSG:6933
+
+pas_pts_map <- st_transform(pas_pts, map_crs)
+pas_sum_map <- st_transform(pas_sum, map_crs)
+pas_union_map <- st_transform(pas_union_wgs84, map_crs)
+occ_map <- st_transform(occ_sf, map_crs)
+pa_agreement_map1 <- st_transform(pa_agreement_map, map_crs)
+
+mainland_bbox <- st_bbox(mainland_sf)
+
+map_limits <- coord_sf(
+  xlim = c(mainland_bbox["xmin"], mainland_bbox["xmax"]),
+  ylim = c(mainland_bbox["ymin"], mainland_bbox["ymax"]),
+  crs = map_crs,
+  expand = FALSE
+)
+```
+
+## map plots
+### richness
+
+```{r}
+conflicted::conflicts_prefer(ggplot2::margin)
+
+plot_rich <- ggplot() +
+  geom_spatraster(data = rich_rast) +
+  scale_fill_viridis_c(
+    option = "magma",
+    direction = -1,
+    begin = 0.05,
+    end = 0.95,
+    name = NULL, # "Richness",
+    breaks = c(1, 3, 5, 7),
+    na.value = "transparent"
+  ) +
+  scale_x_continuous(
+    breaks = seq(-75, -65, by = 5),
+    labels = function(x) paste0(abs(x), "°W")
+  ) +
+  scale_y_continuous(
+    breaks = seq(-55, -20, by = 10),
+    labels = function(y) paste0(abs(y), "°S")
+  ) +
+  map_limits +
+  labs(title = "A) Species richness") +
+  theme_classic(base_size = 7) +
+  theme(
+    axis.line = element_line(
+      linewidth = 0.2,
+      colour = "grey30"
+    ),
+    axis.ticks = element_line(
+      linewidth = 0.2,
+      colour = "grey30"
+    ),
+    axis.text.x = element_text(
+      size = 5.5,
+      colour = "grey30",
+      margin = margin(t = 1)
+    ),
+    axis.text.y = element_text(
+      size = 5.5,
+      colour = "grey30",
+      margin = margin(r = 1)
+    ),
+    axis.title = element_blank(),
+    legend.position = c(0.03, 0.97),
+    legend.justification = c(0, 1),
+    legend.title = element_text(size = 6, face = "bold"),
+    legend.text = element_text(size = 5.5),
+    legend.key.height = unit(2.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+plot_rich
+```
+
+
+
+```{r}
+
+# -----------------------------
+# 1) Richness raster
+# -----------------------------
+plot_rich1 <- ggplot() +
+  geom_spatraster(data = rich_rast) +
+  scale_fill_viridis_c(
+    option = "magma",
+    direction = -1,
+    begin = 0.05,
+    end = 0.95,
+    name = "Richness",
+    breaks = c(1, 3, 5, 7),
+    na.value = "transparent"
+  ) +
+  # geom_sf(
+  #   data = mainland_sf,
+  #   fill = NA,
+  #   colour = "grey85", #alpha("grey75", 0.5),
+  #   linewidth = 0.1
+  # ) +
+  map_limits +
+  theme_void() +
+  theme(legend.position = "topleft")
+plot_rich1
+```
+
+### hotspot 
+
+
+```{r}
+# -----------------------------
+# 2) Hotspots + protected areas
+# -----------------------------
+habitat_pas <- ggplot() +
+  geom_sf(
+    data = st_as_sf(hotspot_poly),
+    aes(color = "Hotspot\narea"),
+    fill = NA,
+    linewidth = 0.25
+  ) +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = pas_union_map,
+    aes(linetype = "Protected\narea"),
+    fill = alpha("steelblue", 0.5),
+    color = "steelblue",
+    linewidth = 0.25
+  ) +
+  scale_color_manual(
+    name = NULL,
+    values = c("Hotspot\narea" = "red"),
+    guide = guide_legend(override.aes = list(linewidth = 0.8))
+  ) +
+  scale_linetype_manual(
+    name = NULL,
+    values = c("Protected\narea" = "solid"),
+    guide = guide_legend(override.aes = list(color = "steelblue", linewidth = 0.8))
+  ) +
+  scale_x_continuous(
+    breaks = seq(-75, -65, by = 5),
+    labels = function(x) paste0(abs(x), "°W")
+  ) +
+  scale_y_continuous(
+    breaks = seq(-55, -20, by = 10),
+    labels = function(y) paste0(abs(y), "°S")
+  ) +
+  map_limits +
+  labs(title = "B) Hotspot area") +
+  theme_classic(base_size = 7) +
+  theme(
+    axis.line = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.ticks = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.text.x = element_text(size = 5.5, colour = "grey30", margin = margin(t = 1)),
+    axis.text.y = element_text(size = 5.5, colour = "grey30", margin = margin(r = 1)),
+    axis.title = element_blank(),
+    legend.position = c(0.03, 0.97),
+    legend.justification = c(0, 1),
+    legend.text = element_text(size = 5.5, lineheight = 0.9),
+    legend.key.height = unit(4.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+habitat_pas
+```
+
+
+```{r}
+# -----------------------------
+# 2) Hotspots + protected areas
+# -----------------------------
+habitat_pas1 <- ggplot() +
+  geom_sf(data = st_as_sf(hotspot_poly),
+          aes(color = "Hotspot area"),
+          fill = NA, linewidth = 0.25
+          ) +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85", #  alpha("grey75", 0.5),
+    linewidth = 0.1
+  ) +
+  geom_sf(data = pas_union_map,
+          aes(linetype = "Protected areas"),
+          fill = alpha("steelblue", 0.5), 
+          color = "steelblue", 
+          linewidth = 0.25
+          ) +
+  scale_color_manual(
+    name   = NULL,
+    values = c("Hotspot area" = "red"),
+    guide  = guide_legend(override.aes = list(linewidth = 0.8))
+  ) +
+  scale_linetype_manual(
+    name   = NULL,
+    values = c("Protected areas" = "solid"),
+    guide  = guide_legend(override.aes = list(color = "steelblue", linewidth = 0.8))
+  ) +
+  map_limits +
+  #coord_sf(expand = FALSE) +
+  #labs(title = "Protected areas and hotspots") +
+  theme_void() +
+  theme(legend.position = "bottom")
+habitat_pas1
+```
+
+
+### survey richness
+
+```{r}
+library(ggplot2)
+library(patchwork)
+library(cowplot)
+
+# 1. Main map: richness and survey records in the top-left;
+#    suppress the fill legend from the main legend box
+map_survey_conaf <- ggplot() +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = pas_pts_map,
+    aes(colour = richness, size = total_records),
+    alpha = 0.85
+  ) +
+  geom_sf(
+    data = pas_sum_map,
+    aes(fill = bird_presence),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+  scale_fill_manual(
+    name = "Non-native\nbird presence",
+    values = c(
+      "No response" = "#12233d",
+      "No records" = "#009E73",
+      "Records present" = "#56B4E9"
+    )
+  ) +
+  scale_colour_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+    breaks = c(1, 3, 5, 7),
+    name = "Richness"
+  ) +
+  scale_size_area(
+    max_size = 5,
+    breaks = c(1, 3, 5, 7, 9, 11),
+    name = "n"
+  ) +
+  guides(
+    fill = "none",
+    colour = "none", #guide_colourbar(order = 1, title.position = "top"),
+    size = guide_legend(order = 2, title.position = "top")
+  ) +
+  scale_x_continuous(
+    breaks = seq(-75, -65, by = 5),
+    labels = function(x) paste0(abs(x), "°W")
+  ) +
+  scale_y_continuous(
+    breaks = seq(-55, -20, by = 10),
+    labels = function(y) paste0(abs(y), "°S")
+  ) +
+  map_limits +
+  labs(title = "C) CONAF survey") +
+  theme_classic(base_size = 7) +
+  theme(
+    axis.line = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.ticks = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.text.x = element_text(size = 5.5, colour = "grey30", margin = margin(t = 1)),
+    axis.text.y = element_text(size = 5.5, colour = "grey30", margin = margin(r = 1)),
+    axis.title = element_blank(),
+    legend.position = c(0.03, 0.97),
+    legend.justification = c(0, 1),
+    legend.text = element_text(size = 5.5, lineheight = 0.9),
+    legend.key.height = unit(4.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.title = element_text(size = 6, face = "bold"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+# 2. Separate plot used only to extract the fill legend
+fill_legend_plot <- ggplot() +
+  geom_sf(
+    data = pas_sum_map,
+    aes(fill = bird_presence),
+    colour = NA
+  ) +
+  scale_fill_manual(
+    name = NULL, #"Non-native\nbird presence",
+    values = c(
+      "No response" = "#12233d",
+      "No records" = "#009E73",
+      "Records present" = "#56B4E9"
+    )
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 6, face = "bold"),
+    legend.text = element_text(size = 5.5, lineheight = 0.9),
+    legend.key.height = unit(4.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    )
+  )
+
+fill_legend <- get_legend(fill_legend_plot)
+
+# 3. Add the fill legend as an inset in the bottom-right corner
+final_map <- map_survey_conaf +
+  inset_element(
+    fill_legend,
+    left = 0.85,
+    bottom = 0.03,
+    right = 1,
+    top = 0.28,
+    align_to = "panel"
+  )
+
+final_map
+```
+
+```{r}
+# -----------------------------
+# 3) Survey records + richness
+# -----------------------------
+map_survey_conaf <- ggplot() +
+  
+    geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+    # Survey intensity and richness for surveyed parks
+  geom_sf(
+    data = pas_pts_map,
+    aes(colour = richness, size = total_records),
+    alpha = 0.85
+  ) +
+  # All protected areas, colour-coded by survey status
+  geom_sf(
+    data = pas_sum_map,
+    aes(fill = bird_presence 
+        ),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+
+scale_fill_manual(
+  name = NULL, #"Non-native\nbird presence",
+  values = c(
+    "No response" = "#12233d", #"#0072B2"
+    "No records" =  "#009E73",
+    "Records present" = "#56B4E9"  )
+) +
+  scale_colour_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+      breaks = c(1, 3, 5, 7), #breaks = pretty_breaks(5),
+    name = "Richness"
+  ) +
+  # scale_size_continuous(
+  #   range = c(1, 3.5),
+  #   breaks = 1:11,
+  #   name = "Survey records"
+  # ) +
+  scale_size_area(
+  max_size = 5,
+  breaks = c(1, 3, 5, 7, 9, 11),
+  name = "n"
+) +
+  guides(
+    fill = guide_legend(order = 1, override.aes = list(linewidth = 0.2)),
+    colour = guide_colourbar(order = 2, title.position = "top"),
+    size = guide_legend(order = 3, title.position = "top")
+  ) +
+  scale_x_continuous(
+    breaks = seq(-75, -65, by = 5),
+    labels = function(x) paste0(abs(x), "°W")
+  ) +
+  scale_y_continuous(
+    breaks = seq(-55, -20, by = 10),
+    labels = function(y) paste0(abs(y), "°S")
+  ) +
+  map_limits +
+  labs(title = "CONAF survey") +
+  theme_classic(base_size = 7) +
+  theme(
+    axis.line = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.ticks = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.text.x = element_text(size = 5.5, colour = "grey30", margin = margin(t = 1)),
+    axis.text.y = element_text(size = 5.5, colour = "grey30", margin = margin(r = 1)),
+    axis.title = element_blank(),
+    legend.position = c(0.03, 0.97),
+    legend.justification = c(0, 1),
+    legend.text = element_text(size = 5.5, lineheight = 0.9),
+    legend.key.height = unit(4.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+map_survey_conaf
+```
+
+
+
+```{r}
+
+# -----------------------------
+# 3) Survey records + richness
+# -----------------------------
+map_survey_conaf1 <- ggplot() +
+  
+    geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+    # Survey intensity and richness for surveyed parks
+  geom_sf(
+    data = pas_pts_map,
+    aes(colour = richness, size = total_records),
+    alpha = 0.85
+  ) +
+  # All protected areas, colour-coded by survey status
+  geom_sf(
+    data = pas_sum_map,
+    aes(fill = bird_presence 
+        ),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+
+
+scale_fill_manual(
+  name = "Non-native\nbird presence",
+  values = c(
+    "No response" = "#12233d", #"#0072B2"
+    "No records" =  "#009E73",
+    "Records present" = "#56B4E9"  )
+) +
+  scale_colour_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+      breaks = c(1, 3, 5, 7), #breaks = pretty_breaks(5),
+    name = "Species richness"
+  ) +
+  # scale_size_continuous(
+  #   range = c(1, 3.5),
+  #   breaks = 1:11,
+  #   name = "Survey records"
+  # ) +
+  scale_size_area(
+  max_size = 5,
+  breaks = c(1, 3, 5, 7, 9, 11),
+  name = "Survey records"
+) +
+  guides(
+    fill = guide_legend(order = 1, override.aes = list(linewidth = 0.2)),
+    colour = guide_colourbar(order = 2, title.position = "top"),
+    size = guide_legend(order = 3, title.position = "top")
+  ) +
+  map_limits + #coord_sf(expand = FALSE) +
+  theme_void(base_size = 11) +
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    #legend.title = element_text(face = "bold"),
+     legend.box.margin = margin(t = 0, b = 0)
+  )
+
+map_survey_conaf1
+
+```
+
+### agreement
+
+
+
+```{r}
+pas_combined_spatial %>%
+  st_drop_geometry() %>%
+  count(conaf_presence, ebird_presence)
+
+sum(is.na(pas_combined_spatial$conaf_presence))
+
+pa_agreement_map <- pas_combined_spatial %>%
+  mutate(
+    conaf_presence_clean = str_squish(tolower(conaf_presence)),
+    ebird_presence_clean = str_squish(tolower(ebird_presence)),
+    
+    agreement = case_when(
+      conaf_presence_clean == "presence" &
+        ebird_presence_clean == "presence" ~
+        "Recorded by both",
+      
+      conaf_presence_clean == "presence" &
+        ebird_presence_clean == "no record" ~
+        "CONAF only",
+      
+      conaf_presence_clean == "no record" &
+        ebird_presence_clean == "presence" ~
+        "eBird only",
+      
+      conaf_presence_clean == "no record" &
+        ebird_presence_clean == "no record" ~
+        "CONAF absence; no eBird record",
+      
+      conaf_presence_clean == "no response" &
+        ebird_presence_clean == "presence" ~
+        "eBird record; no CONAF response",
+      
+      conaf_presence_clean == "no response" &
+        ebird_presence_clean == "no record" ~
+        "No CONAF response; no eBird record"
+    )
+  )
+
+pa_agreement_map %>%
+  st_drop_geometry() %>%
+  count(agreement)
+
+pa_agreement_map1 <- st_transform(pa_agreement_map, map_crs)
+
+plot_agree1 <- ggplot() +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = pa_agreement_map1,
+    aes(fill = agreement),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+  scale_fill_manual(
+    name = "Record category",
+    values = c(
+      "Recorded by both" = "#1b7837",
+      "CONAF only" = "#762a83",
+      "eBird only" = "#e08214",
+      "CONAF absence; no eBird record" = "grey30",
+      "eBird record; no CONAF response" = "#f6c26b",
+      "No CONAF response; no eBird record" = "grey75"
+    ),
+    breaks = c(
+      "Recorded by both",
+      "CONAF only",
+      "eBird only",
+      "CONAF absence; no eBird record",
+      "eBird record; no CONAF response",
+      "No CONAF response; no eBird record"
+    ),
+    na.value = "grey50"
+  ) +
+  map_limits +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    plot.background = element_rect(fill = "white", colour = NA)
+  )
+
+plot_agree1
+```
+
+
+```{r}
+plot_agree <- ggplot() +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = pa_agreement_map1,
+    aes(fill = agreement),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+scale_fill_manual(
+  name = "Record category",
+  values = c(
+    "Recorded by both" = "#1b7837",
+    "CONAF only" = "#762a83",
+    "eBird only" = "#e08214",
+    "CONAF absence; no eBird record" = "grey30",
+    "eBird record; no CONAF response" = "#f6c26b",
+    "No CONAF response; no eBird record" = "grey75"
+  ),
+  breaks = c(
+    "Recorded by both",
+    "CONAF only",
+    "eBird only",
+    "CONAF absence; no eBird record",
+    "eBird record; no CONAF response",
+    "No CONAF response; no eBird record"
+  ),
+  labels = c(
+  "Both",
+  "CONAF only",
+  "eBird only",
+  "CONAF absence;\nno eBird record",
+  "eBird record\nno CONAF response",
+  "No CONAF response;\nno eBird record"
+),
+  na.value = "grey50"
+) +
+  scale_x_continuous(
+    breaks = seq(-75, -65, by = 5),
+    labels = function(x) paste0(abs(x), "°W")
+  ) +
+  scale_y_continuous(
+    breaks = seq(-55, -20, by = 10),
+    labels = function(y) paste0(abs(y), "°S")
+  ) +
+  map_limits +
+  labs(title = "D) eBird-CONAF\nagreement") +
+  theme_classic(base_size = 7) +
+  theme(
+    axis.line = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.ticks = element_line(linewidth = 0.2, colour = "grey30"),
+    axis.text.x = element_text(size = 5.5, colour = "grey30", margin = margin(t = 1)),
+    axis.text.y = element_text(size = 5.5, colour = "grey30", margin = margin(r = 1)),
+    axis.title = element_blank(),
+    legend.position = c(0.6, 0.35), # c(x, y)
+    legend.justification = c(0, 1),
+    legend.text = element_text(size = 5.5, lineheight = 0.9),
+    legend.key.height = unit(4.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.title = element_text(size = 6, face = "bold"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 0, 2, 2)
+  )
+
+plot_agree
+```
+
+
+
+## combine maps
+
+```{r}
+maps_row <- plot_rich + habitat_pas + final_map + plot_agree + #map_survey_pres2 +
+  plot_layout(ncol = 5, widths = c(1, 1, 1, 1, 0.18))
+  #plot_layout(ncol = 4) 
+maps_row
+
+# maps_row <- plot_rich +
+#   habitat_pas +
+#   patchwork::free(final_map) +
+#   plot_agree +
+#   plot_layout(ncol = 4)
+
+ggsave("CONAF survey/aim3_maps_v2.pdf",  
+       maps_row,
+       width    = 20,
+       height   = 20,
+       units    = "cm"
+       ) 
+
+ggsave("CONAF survey/aim3_maps_v2.tif",  
+       maps_row,
+       width    = 20,
+       height   = 20,
+       units    = "cm",
+       dpi = 300
+       ) 
+```
+
+
+```{r}
+# common map theme
+theme_map2 <- theme_void(base_size = 11) +
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    #legend.title = element_text(face = "bold"),
+    legend.background = element_rect(fill = scales::alpha("white", 0.85), color = NA)
+  )
+
+plot_rich2   <- plot_rich1   + theme_map2
+habitat_pas2 <- habitat_pas1 + theme_map2
+map_survey2  <- map_survey_conaf  + theme_map2
+plot_agree2  <- plot_agree  + theme_map2
+
+maps_row <- plot_rich2 + habitat_pas2 + map_survey2 + plot_agree2 + #map_survey_pres2 +
+  plot_layout(ncol = 4, guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(legend.position = "right")
+
+#dir.create("CONAF survey", showWarnings = FALSE, recursive = TRUE)
+
+ggsave("CONAF survey/aim3_maps2_v1.pdf",  
+       maps_row,
+       width    = 17,
+       height   = 20,
+       units    = "cm"
+       ) 
+
+
+maps_row_nolegend <- plot_rich2 + habitat_pas2 + map_survey2 + plot_agree2 + #map_survey_pres2 +
+  plot_layout(ncol = 4, guides = "collect") +
+  plot_annotation(tag_levels = "A") &
+  theme(legend.position = "none")
+
+ggsave("CONAF survey/aim3_maps2_v1_nolegend.pdf",  
+       maps_row_nolegend,
+       width    = 18,
+       height   = 20,
+       units    = "cm"
+       ) 
+
+```
+
+## survey results
+```{r}
+# -----------------------------
+# Species summary barplot
+# -----------------------------
+p_survey1 <- ggplot(plot_df, aes(x = value, y = species, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.65) +
+    scale_y_discrete(
+    labels = function(x) str_wrap(x, width = 18)
+  ) +
+  #   geom_phylopic(
+  #                 data = img_df,
+  #                 aes(x = x, y = species, img = img),
+  #                 height = 0.75,
+  #                 #color = "purple",
+  #                 inherit.aes = FALSE
+  # ) +
+  scale_fill_manual(
+    values = c("#004D40", "steelblue"),
+    name = NULL,
+    labels = c("n_records" = "CONAF records", 
+               "n_parks" = "Protected areas")
+  ) +
+  labs(
+    x = "Number of records",
+    y = NULL
+  ) +
+  theme_classic(base_size = 10) +
+    theme(
+    legend.position = c(0.75, 0.15)
+  )
+  #theme(
+    #legend.position = "inside"
+    # axis.text.y = element_text(size = 14),
+    # axis.text.x = element_text(size = 11),
+    # axis.title = element_text(size = 12),
+    # legend.text = element_text(size = 11),
+    # legend.title = element_text(size = 11)
+  
+p_survey1
+ 
+
+ggsave("CONAF survey/CONAF_summary_barplot_v1.pdf",
+  p_survey1,
+  width = 3.5,
+  height = 4,
+  units = "in",
+       ) 
+
+
+ggsave(
+  "CONAF survey/CONAF_summary_barplot_v1.png",
+  p_survey1,
+  width = 3.5,
+  height = 4,
+  units = "in",
+  dpi = 300
+)
+```
+
+
+## attempts to combine
+
+```{r}
+ggpubr::ggarrange(maps_row + p_survey1)
+
+ggsave("CONAF survey/Fig.aim3.pdf",  
+       aim3_plot ,
+       width    = 18,
+       height   = 22,
+       units    = "cm"
+       ) 
+```
+
+
+
+
+```{r}
+combined_figure <-
+  plot_rich1 +
+  habitat_pas1 +
+  map_survey_conaf +
+  p_survey1 +
+  plot_layout(
+    nrow = 1,
+    widths = c(1, 1, 1, 1.4),
+    guides = "collect"
+  ) &
+  theme(
+    legend.position = "none",
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+combined_figure
+
+ggsave("CONAF survey/aim3.pdf",  
+       combined_figure,
+       width    = 18,
+       height   = 22,
+       units    = "cm"
+       ) 
+
+ggsave(
+  "CONAF survey/figure_maps_surveys.png",
+  combined_figure,
+  width = 16,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+# legend
+combined_legend <-
+  plot_rich1 +
+  habitat_pas1 +
+  map_survey_conaf +
+  p_survey1 +
+  plot_layout(
+    nrow = 1,
+    widths = c(1, 1, 1, 1.4),
+    guides = "collect"
+  ) &
+  theme(
+    legend.position = "right",
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+combined_legend
+
+ggsave("CONAF survey/aim3_legend.pdf",  
+       combined_figure,
+       width    = 18,
+       height   = 22,
+       units    = "cm"
+       ) 
+
+```
+
+```{r}
+
+
+aim3_plot <- plot_rich1 + habitat_pas1 + map_survey_conaf + p_survey1 +
+  plot_layout(widths = c(1, 1, 1, 1.5),
+              heights = c(1,1,1, 0.75), 
+              nrow = 1, guides = "collect") &
+   theme(legend.position = "bottom")
+
+ggsave("CONAF survey/Fig.aim3.pdf",  
+       aim3_plot ,
+       width    = 18,
+       height   = 22,
+       units    = "cm"
+       ) 
+```
+
+
+
+
+```{r}
+aim3_plot <- plot_rich1 + habitat_pas1 + map_survey_conaf + p_survey1 +
+  plot_layout(widths = c(1, 1, 1, 1.5),
+              heights = c(1,1,1, 0.75))
+
+ggpubr::ggarrange(plot_rich, habitat_pas, map_survey, p_survey,
+                  ncol = 4,
+                  widths = c(0.75, 0.75, 0.75, 1.5),
+                  heights = c(1,1,1, 0.75))
+                  #common.legend = TRUE,
+                  #legend = "bottom")
+
+ggsave("richness_parks_hotspots_conaf.png",  
+       dpi=300)
+       #aim3_plot,
+       width    = 12,
+       height   = 18,
+       units    = "cm",
+       dpi      = 300 
+       ) #width = 8, height = 7, dpi = 300
+
+
+# common map theme
+theme_map2 <- theme_void(base_size = 11) +
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(face = "bold"),
+    legend.background = element_rect(fill = scales::alpha("white", 0.85), color = NA)
+  )
+
+plot_rich2   <- plot_rich1   + theme_map2
+habitat_pas2 <- habitat_pas1 + theme_map2
+map_survey2  <- map_survey1  + theme_map2
+map_survey_pres2  <- map_survey_pres  + theme_map2
+
+maps_row <- plot_rich2 + habitat_pas2 + map_survey2 + map_survey_pres2 +
+  plot_layout(ncol = 4, guides = "collect") &
+  theme(legend.position = "right")
+
+#dir.create("CONAF survey", showWarnings = FALSE, recursive = TRUE)
+
+ggsave("CONAF survey/richness_parks_hotspots_legend.pdf",  
+       maps_row,
+       width    = 12,
+       height   = 18,
+       units    = "cm",
+       dpi      = 300 
+       ) 
+
+# bar chart 
+
+ggsave("conaf.pdf",  
+       p_survey1,
+       width    = 12,
+       height   = 12,
+       units    = "cm",
+       dpi      = 300 
+       ) 
+
+# all combined (doesnt look good)
+final_panel <- maps_row + p_survey2 +
+  plot_layout(heights = c(1, 0.5),
+              widths = c(1.5, 1))
+
+final_panel
+```
+
+
+# Save 
+
+```{r}
+save.image(file = "outputs/snaspe_21-10-2026.RData")
+```
+
+# PPT plots
+
+
+```{r}
+map_crs <- st_crs(mainland_sf)  # EPSG:6933
+
+pas_pts_map <- st_transform(pas_pts, map_crs)
+pas_sum_map <- st_transform(pas_sum, map_crs)
+pas_union_map <- st_transform(pas_union_wgs84, map_crs)
+occ_map <- st_transform(occ_sf, map_crs)
+
+mainland_bbox <- st_bbox(mainland_sf)
+
+map_limits <- coord_sf(
+  xlim = c(mainland_bbox["xmin"], mainland_bbox["xmax"]),
+  ylim = c(mainland_bbox["ymin"], mainland_bbox["ymax"]),
+  crs = map_crs,
+  expand = FALSE
+)
+
+dir.create("ppt_figures", showWarnings = FALSE)
+
+
+
+```
+
+
+```{r}
+conflicted::conflicts_prefer(ggplot2::margin)
+
+plot_rich <- ggplot() +
+  geom_spatraster(data = rich_rast) +
+  scale_fill_viridis_c(
+    option = "magma",
+    direction = -1,
+    begin = 0.05,
+    end = 0.95,
+    name = NULL, #" Species\nrichness",
+    breaks = c(1, 3, 5, 7),
+    na.value = "transparent"
+  ) +
+  scale_x_continuous(
+    breaks = seq(-75, -65, by = 5),
+    labels = function(x) paste0(abs(x), "°W")
+  ) +
+  scale_y_continuous(
+    breaks = seq(-55, -20, by = 10),
+    labels = function(y) paste0(abs(y), "°S")
+  ) +
+  map_limits +
+  #labs(title = "Species\nrichness") +
+  theme_classic(base_size = 14) +
+  theme(
+    axis.line = element_line(
+      linewidth = 0.2,
+      colour = "grey30"
+    ),
+    axis.ticks = element_line(
+      linewidth = 0.2,
+      colour = "grey30"
+    ),
+    axis.text.x = element_text(
+      size = 10,
+      colour = "grey30",
+      margin = margin(t = 1)
+    ),
+    axis.text.y = element_text(
+      size = 10,
+      colour = "grey30",
+      margin = margin(r = 1)
+    ),
+    axis.title = element_blank(),
+    legend.position = c(0.03, 0.97),
+    legend.justification = c(0, 1),
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 10),
+    legend.key.height = unit(2.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+
+plot_rich
+
+ggsave(
+  filename = "ppt_figures/fig_map_richness.png",
+  plot = plot_rich ,
+  width = 5,
+  height = 15,
+  units = "cm",
+  dpi = 600
+)
+```
+
+
+
+
+
+```{r}
+# -----------------------------
+# 2) Hotspots + protected areas
+# -----------------------------
+habitat_pas <- ggplot() +
+  geom_sf(
+    data = st_as_sf(hotspot_poly),
+    aes(color = "Hotspot\narea"),
+    fill = NA,
+    linewidth = 0.25
+  ) +
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = "grey85",
+    linewidth = 0.1
+  ) +
+  geom_sf(
+    data = pas_union_map,
+    aes(linetype = "Protected\narea"),
+    fill = alpha("steelblue", 0.5),
+    color = "steelblue",
+    linewidth = 0.25
+  ) +
+  scale_color_manual(
+    name = NULL,
+    values = c("Hotspot\narea" = "red"),
+    guide = guide_legend(override.aes = list(linewidth = 0.8))
+  ) +
+  scale_linetype_manual(
+    name = NULL,
+    values = c("Protected\narea" = "solid"),
+    guide = guide_legend(override.aes = list(color = "steelblue", linewidth = 0.8))
+  ) +
+    map_limits +
+  #labs(title = "Hotspot\narea") +
+    theme_void(base_size = 14) +
+  
+  # scale_x_continuous(
+  #   breaks = seq(-75, -65, by = 5),
+  #   labels = function(x) paste0(abs(x), "°W")
+  # ) +
+  # scale_y_continuous(
+  #   breaks = seq(-55, -20, by = 10),
+  #   labels = function(y) paste0(abs(y), "°S")
+  # ) +
+  # 
+  # #theme_classic(base_size = 14) +
+  theme(
+    # axis.line = element_line(linewidth = 0.2, colour = "grey30"),
+    # axis.ticks = element_line(linewidth = 0.2, colour = "grey30"),
+    # axis.text.x = element_text(size = 10, colour = "grey30", margin = margin(t = 1)),
+    # axis.text.y = element_text(size = 10, colour = "grey30", margin = margin(r = 1)),
+    # axis.title = element_blank(),
+    legend.position = "none",
+    #legend.justification = c(0, 1),
+    legend.text = element_text(size = 10, lineheight = 0.9),
+    legend.key.height = unit(4.5, "mm"),
+    legend.key.width = unit(2.5, "mm"),
+    legend.background = element_rect(
+      fill = alpha("white", 0.75),
+      colour = NA
+    ),
+    plot.margin = margin(2, 2, 2, 2)
+  )
+
+habitat_pas
+
+ggsave(
+  filename = "ppt_figures/fig_map_hotspot_legend.png",
+  plot = habitat_pas,
+  width = 5,
+  height = 15,
+  units = "cm",
+  dpi = 600
+)
+```
+
+
+
+
+```{r}
+map_survey_conaf <- ggplot() +
+    # Survey intensity and richness for surveyed parks
+  geom_sf(
+    data = pas_pts,
+    aes(colour = richness, size = total_records),
+    alpha = 0.85
+  ) +
+  # All protected areas, colour-coded by survey status
+  geom_sf(
+    data = pas_sum,
+    aes(fill = bird_presence 
+        ),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = alpha("grey75", 0.5),
+    linewidth = 0.1
+  ) +
+scale_fill_manual(
+  name = "Non-native\nbird presence",
+  values = c(
+    "No response" = "#12233d", #"#0072B2"
+    "No records" =  "#009E73",
+    "Records present" = "#56B4E9"  )
+) +
+  scale_colour_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+    breaks = pretty_breaks(5),
+    name = "Species richness"
+  ) +
+  # scale_size_continuous(
+  #   range = c(1, 3.5),
+  #   breaks = 1:11,
+  #   name = "Survey records"
+  # ) +
+  scale_size_area(
+  max_size = 5,
+  breaks = c(1, 3, 5, 7, 9, 11),
+  name = "Survey records"
+) +
+  #labs(title="CONAF\nsurvey") +
+  guides(
+    fill = guide_legend(order = 1, override.aes = list(linewidth = 0.2)),
+    colour = guide_colourbar(order = 2, title.position = "top"),
+    size = guide_legend(order = 3, title.position = "top")
+  ) +
+  coord_sf(expand = FALSE) +
+  theme_void(base_size = 14) +
+  theme(
+    legend.position = "none",
+    legend.box = "vertical",
+    legend.title = element_text(size=10)
+  )
+
+map_survey_conaf 
+
+ggsave(
+  filename = "ppt_figures/fig_conaf.png",
+  plot = map_survey_conaf ,
+  width = 5,
+  height = 15,
+  units = "cm",
+  dpi = 600
+)
+
+
+map_survey_conaf <- map_survey_conaf +
+  theme(legend.position = "none")
+
+
+```
+
+```{r}
+library(ggplot2)
+library(patchwork)
+
+# Example limits for mainland Chile.
+# Replace these with your intended longitude/latitude limits.
+map_xlim <- c(-76, -66)
+map_ylim <- c(-56, -17)
+
+format_map <- function(p) {
+  p +
+    coord_sf(
+      crs = sf::st_crs(4326),
+      default_crs = sf::st_crs(4326),
+      xlim = map_xlim,
+      ylim = map_ylim,
+      expand = FALSE
+    ) +
+    scale_x_continuous(
+      breaks = c(-75, -70),
+      labels = function(x) paste0(abs(x), "°W")
+    ) +
+    scale_y_continuous(
+      breaks = c(-55, -45, -35, -25),
+      labels = function(y) paste0(abs(y), "°S")
+    ) +
+    theme_classic(base_size = 14) +
+    theme(
+      axis.line = element_line(
+        linewidth = 0.2,
+        colour = "grey30"
+      ),
+      axis.ticks = element_line(
+        linewidth = 0.2,
+        colour = "grey30"
+      ),
+      axis.text.x = element_text(
+        size = 10,
+        colour = "grey30",
+        margin = ggplot2::margin(t = 1)
+      ),
+      axis.text.y = element_text(
+        size = 10,
+        colour = "grey30",
+        margin = ggplot2::margin(r = 1)
+      ),
+      axis.title = element_blank(),
+
+      # Keep any existing legends inside the panels
+      legend.position = "inside",
+      legend.position.inside = c(0.03, 0.97),
+      legend.justification = c(0, 1),
+      legend.background = element_rect(
+        fill = scales::alpha("white", 0.75),
+        colour = NA
+      ),
+
+      plot.margin = ggplot2::margin(2, 2, 2, 2)
+    )
+}
+
+plot_rich_aligned <- plot_rich_aligned +
+  scale_x_continuous(
+    breaks = -70,
+    labels = "70°W"
+  )
+
+habitat_pas_aligned <- format_map(habitat_pas) +
+  theme(legend.position = "none")
+
+map_conaf_aligned <- format_map(map_survey_conaf) +
+  theme(legend.position = "none")
+
+
+# Hide axes but retain the space occupied by their labels
+hide_map_axes <- theme(
+  axis.text.x = element_text(colour = "transparent"),
+  axis.text.y = element_text(colour = "transparent"),
+  axis.ticks = element_blank(),
+  axis.line = element_blank(),
+  axis.title = element_blank()
+)
+
+# plot_rich_aligned <- format_map(plot_rich) +
+#   hide_map_axes
+
+# Hotspots: no visible axes
+habitat_pas_aligned <- format_map(habitat_pas) +
+  hide_map_axes + 
+  theme(legend.position = "none")
+
+# CONAF: no visible axes or legends
+map_conaf_aligned <- format_map(map_survey_conaf) +
+  hide_map_axes +
+  theme(legend.position = "none")
+
+
+maps_ppt <- (
+  plot_rich_aligned |
+  habitat_pas_aligned |
+  map_conaf_aligned
+) +
+  plot_layout(
+    ncol = 3,
+    widths = c(1, 1, 1),
+    guides = "keep"
+  )
+
+maps_ppt
+
+ggsave(
+  filename = "ppt_figures/maps_ppt.png",
+  plot = maps_ppt,
+  width = 8,
+  height = 10,
+  units = "cm",
+  dpi = 600,
+  bg = "white"
+)
+```
+
+
+```{r}
+maps_ppt <- plot_rich + habitat_pas + map_survey_conaf +
+    plot_layout(
+    ncol = 3,
+    #widths = c(1, 1),
+    guides = "keep"
+  )
+
+maps_ppt
+
+ggsave(
+  filename = "ppt_figures/maps_ppt.png",s
+  plot = maps_ppt ,
+  width = 8,
+  height = 15,
+  units = "cm",
+  dpi = 600
+)
+```
+
+```{r}
+map_survey_conaf_legend <- ggplot() +
+    # Survey intensity and richness for surveyed parks
+  geom_sf(
+    data = pas_pts,
+    aes(colour = richness, size = total_records),
+    alpha = 0.85
+  ) +
+  # All protected areas, colour-coded by survey status
+  geom_sf(
+    data = pas_sum,
+    aes(fill = bird_presence 
+        ),
+    colour = NA,
+    linewidth = 0.15
+  ) +
+
+  geom_sf(
+    data = mainland_sf,
+    fill = NA,
+    colour = alpha("grey75", 0.5),
+    linewidth = 0.1
+  ) +
+scale_fill_manual(
+  name = "Non-natives",
+  values = c(
+    "No response" = "#12233d", #"#0072B2"
+    "No records" =  "#009E73",
+    "Records present" = "#56B4E9"  )
+) +
+  scale_colour_viridis_c(
+    option = "magma",
+    direction = 1,
+    begin = 0.98,
+    end = 0.12,
+    breaks = pretty_breaks(5),
+    name = "Richness"
+  ) +
+  # scale_size_continuous(
+  #   range = c(1, 3.5),
+  #   breaks = 1:11,
+  #   name = "Survey records"
+  # ) +
+  scale_size_area(
+  max_size = 5,
+  breaks = c(1, 3, 5, 7, 9, 11),
+  name = "Records"
+) +
+  #labs(title="CONAF\nsurvey") +
+  guides(
+    fill = guide_legend(order = 1, override.aes = list(linewidth = 0.2)),
+    colour = guide_colourbar(order = 2, title.position = "top"),
+    size = guide_legend(order = 3, title.position = "top")
+  ) +
+  coord_sf(expand = FALSE) +
+  theme_void(base_size = 14) +
+  theme(
+    legend.position = "right",
+    legend.box = "vertical",
+    legend.title = element_text(size=10)
+  )
+
+
+dir.create("ppt_figures", showWarnings = FALSE)
+
+ggsave(
+  filename = "ppt_figures/fig_map_survey_conaf_legend.png",
+  plot = map_survey_conaf_legend ,
+  width = 8,
+  height = 10,
+  units = "cm",
+  dpi = 600
+)
+
+```
+
+
+
+

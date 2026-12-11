@@ -1,0 +1,3412 @@
+---
+title: "Niche modelling"
+author: "Annemarie"
+date: "2026-06-12"
+output: html_document
+---
+
+
+# load libraries
+```{r}
+# packs <- c("raster","sp","dplyr","readxl","readr","tidyr","ade4","ecospat", "conflicted")
+# to_install <- packs[!sapply(packs, requireNamespace, quietly = TRUE)]
+# if (length(to_install) > 0) install.packages(to_install)
+# invisible(lapply(packs, library, character.only = TRUE))
+
+library(dplyr)
+library(tidyr)
+library(ade4)
+library(ecospat)
+library(raster)
+library(spThin)
+library(dggridR)
+library(dismo)
+library(terra)
+library(sf)
+
+# Resolver conflictos comunes
+conflicted::conflicts_prefer(
+  terra::extract,
+  dplyr::filter,
+  dplyr::select,
+  base::intersect
+)
+
+
+```
+# import species files 
+
+code for this last filtering step in "R1b_Data Preparation_2024.Rmd'
+```{r}
+
+occs_filt <- read.csv("data/occurrences_filtered_final.csv" ) |> 
+  dplyr::filter(species!="Shiny cowbird")
+
+# set dataframes
+nativas <- occs_filt %>%
+   filter(status=="native")
+
+inv_chile <- occs_filt %>%
+  filter(status=="invaded_chile")
+
+pres_inv    <- occs_filt %>%
+  filter(status=="invaded_global")
+
+pres_inv_global <- bind_rows(pres_inv, inv_chile ) 
+
+inv_global <- pres_inv_global %>% 
+  group_by(species) %>% 
+  slice_sample(n = 5000) %>% 
+  ungroup()
+
+# correct status count(chile included in global)
+count_native <- nativas %>% 
+  group_by(common_name, scientific_name) %>% 
+  tally() |> 
+  rename(native=n)
+count_global <- inv_global %>% 
+  group_by(common_name, scientific_name) %>% 
+  tally() |> 
+  rename(nonnative_global=n)
+count_chile <- inv_chile %>% 
+  group_by(common_name, scientific_name) %>% 
+  tally() |> 
+  rename(nonnative_chile=n)
+
+status_count <- left_join(count_native, count_global) |> 
+  left_join(count_chile)
+#write.csv(status_count, "niche results_v3/species_occurrences_final.csv" )
+
+
+#
+common_species <- Reduce(intersect, list(
+  unique(nativas$species),
+  unique(inv_global$species),
+  unique(inv_chile$species)
+))
+
+sci_species <- Reduce(intersect, list(
+  unique(nativas$scientific_name),
+  unique(inv_global$scientific_name),
+  unique(inv_chile$scientific_name)
+))
+
+
+unique(nativas$species)
+unique(inv_chile$species)
+unique(inv_global$species)
+
+
+
+```
+
+
+# load climate raster
+```{r}
+#dir.create("niche results_neobiota", showWarnings = FALSE, recursive = TRUE)
+
+# set climatic variables
+capas <- list.files("../Data/chelsa world/", pattern = "\\.tif$", full.names = TRUE)
+#vars8 <- c("bio_01", "bio_04", "bio_05", "bio_06", "bio_12", "bio_13", "bio_14", "bio_15")
+vars <- c("bio_04", "bio_05", "bio_13", "bio_14", "bio_15")
+capas_sel <- capas[grepl(paste(vars, collapse = "|"), basename(capas), ignore.case = TRUE)]
+
+rstack <- stack(capas_sel)
+names(rstack) <- c( "bio04", "bio05", "bio13", "bio14", "bio15")
+```
+
+# helper
+
+## set mask directry
+```{r}
+work_dir <- "D:/Analyses IEB/Data/background_masks/raster_temp"
+dir.create(work_dir, recursive = TRUE, showWarnings = FALSE)
+stopifnot(dir.exists(work_dir))
+
+raster::rasterOptions(
+  tmpdir = work_dir,
+  maxmemory = 1e7,
+  chunksize = 1e6
+)
+```
+
+
+## escapees
+```{r}
+escapees <- c(
+  "Mitred Parakeet",
+  "Red-masked Parakeet",
+  "Red-crested Cardinal"
+)
+
+
+```
+
+##species master
+```{r}
+species_master <- tibble(
+  species = c(
+    "Muscovy duck", "Red-crested cardinal", "Shiny cowbird", "Screaming cowbird",
+    "House sparrow", "Ring-necked pheasant", "California quail", "Monk parakeet",
+    "Red-fronted parrot", "Mitred parakeet", "Rock pigeon"
+  ),
+  scientific_name = c(
+    "Cairina moschata", "Paroaria coronata", "Molothrus bonariensis", "Molothrus rufoaxillaris",
+    "Passer domesticus", "Phasianus colchicus", "Callipepla californica", "Myiopsitta monachus",
+    "Psittacara erythrogenys", "Psittacara mitratus", "Columba livia"
+  ),
+  native_countries = list(
+    c("MX","GT","BZ","HN","NI","CR","PA","CO","VE","GY","SR","GF","EC","PE","BO","BR","PY","AR","UY"),
+    c("AR","BO","PY","UY","BR"),
+    c("CO","VE","GY","SR","GF","EC","PE","BR","BO","PY","UY","AR","TT"),
+    c("AR","PY","BO","BR","UY"),
+    c("DZ","EG","LY","MA","TN","AT","BE","BG","CH","CY","CZ","DE","DK","EE","ES","FI","FR","GB","GR","HR","HU","IE","IT","LT","LU","LV","NL","NO","PL","PT","RO","RU","SE","SI","SK","UA","CN","IN","IR","IQ","IL","JP","JO","KZ","KG","LB","MN","NP","OM","PK","SA","SY","TJ","TM","TR","UZ","YE"),
+    c("CN","RU","KP","KR","MN","VN","LA","MM","KG","KZ","UZ","TJ","TM","GE","AM","AZ","TR","IR"),
+    c("MX","US"),
+    c("AR","BO","BR","PY","UY"),
+    c("EC","PE"),
+    c("PE","BO","AR"),
+    c("GB","IE","FR","ES","PT","IT","GR","MT","TR","LB","SY","IL","PS","JO","EG","MA","DZ","TN","LY","SD","OM","AE","AZ","KZ","TM","UZ","KG","TJ","PK","IN","NP","CN")
+  )
+)
+
+species_master <- species_master |> 
+  filter(!species %in% c("Mitred parakeet", "Red-fronted parrot", "Red-crested cardinal"
+))
+```
+
+
+
+## map
+
+```{r}
+mainland_sf <- sf::st_read(
+  "../Data/maps_Chile/chile_without_remote_islands.gpkg",
+  layer = "chile_without_remote_islands",
+  quiet = TRUE
+)
+
+
+stopifnot(
+  inherits(mainland_sf, "sf"),
+  all(sf::st_is_valid(mainland_sf)),
+  !is.na(sf::st_crs(mainland_sf))
+)
+
+plot(sf::st_geometry(mainland_sf))
+
+plot(mainland_sf, col = "grey85", border = "grey40")
+```
+
+
+
+## year introduced
+### global
+
+```{r}
+file <- "../Data/FirstRecords_dataset_public_v4.0.csv"
+readLines(file, n = 2)
+readr::guess_encoding(file)
+firstrecords_raw <- read.csv2("../Data/FirstRecords_dataset_public_v4.0.csv",
+                          sep = ";",
+                          fileEncoding = "UTF-8",
+                          stringsAsFactors = FALSE)
+
+firstrecords <- firstrecords_raw |> 
+  filter(taxon %in% sci_species,
+         confidenceFirstRecordEvent=="high confidence",
+         occurrenceStatus=="present")
+
+unique(firstrecords$taxon)
+
+molothrus_records <- firstrecords_raw |>
+  dplyr::filter(
+    grepl("Molothrus", taxon, ignore.case = TRUE)
+  )
+
+nrow(molothrus_records)
+#View(molothrus_records)
+
+firstrecordsXspecies <- firstrecords |> 
+  group_by(taxon) |> 
+  summarise(avg_intro_year=round(mean(firstRecordEvent),0)) |> 
+  rename(scientific_name=taxon)
+
+glimpse(firstrecordsXspecies)
+
+dplyr::anti_join(
+  data.frame(scientific_name = unique(sci_species)),
+  firstrecordsXspecies,
+  by = "scientific_name"
+)
+```
+
+
+### chile
+
+```{r}
+introduction_years <- data.frame(
+  species = c(
+    "Rock pigeon",
+    "Shiny cowbird",
+    "California quail",
+    "Ring-necked pheasant",
+    "House sparrow",
+    "Muscovy duck",
+    "Monk parakeet",
+    "Screaming cowbird"
+  ),
+  
+  scientific_name = c(
+    "Columba livia",
+    "Molothrus bonariensis",
+    "Callipepla californica",
+    "Phasianus colchicus",
+    "Passer domesticus",
+    "Cairina moschata",
+    "Myiopsitta monachus",
+    "Molothrus rufoaxillaris"
+  ),
+  
+  first_introduction_year = c(
+    1572,
+    1800,
+    1864,
+    1886,
+    1904,
+    1904,
+    1972,
+    2003
+  ),
+  
+  stringsAsFactors = FALSE
+)
+```
+
+```{r}
+years_intro <- c(1904, 1572,  1864 ,1886, 1904, 1800, 2003, 1972)
+years_intro1 <- c(1904,   1864 ,1886, 1904, 1800, 2003, 1972)
+mean(years_intro)
+mean(years_intro1)
+
+years_ago <- 2024-1863
+years_ago1 <- 2024-1905
+
+avgbuffer <- years_ago * 4.59
+avgbuffer1 <- years_ago1 * 4.59
+```
+
+300 km buffer corresponds to species introduced 60 years ago.
+
+# background masks
+
+## valid environmental background mask
+
+```{r load}
+library(raster)
+
+valid_env_mask <- raster::raster(
+  "../Data/background_masks/valid_env_mask.tif"
+)
+
+chile_bg_mask <- raster::raster(
+  "../Data/background_masks/chile_mainland_bg_mask_v3.tif"
+)
+```
+
+
+```{r compare}
+raster::compareRaster(
+  rstack[[1]],
+  valid_env_mask,
+  chile_bg_mask,
+  extent = FALSE,   # Chile mask has a smaller extent by design
+  rowcol = FALSE,
+  crs = TRUE,
+  res = TRUE,
+  orig = TRUE,
+  rotation = TRUE,
+  stopiffalse = FALSE
+)
+```
+### create and save
+
+```{r create and save}
+# ---------------------------------------------------------------
+# 1. Valid climate cells across every layer of rstack
+# ---------------------------------------------------------------
+valid_env_mask <- raster::calc(
+  rstack,
+  fun = function(x) as.integer(all(!is.na(x)))
+)
+valid_env_mask[valid_env_mask == 0] <- NA
+
+# ---------------------------------------------------------------
+# 2. Valid background cells within Mainland-only Chile polygon
+# ---------------------------------------------------------------
+# mainland_sf should be the NEW boundary that you inspected and
+# confirmed excludes the islands you want to omit.
+class(mainland_sf)
+# If class includes "sfc" (common after st_union):
+mainland_sf <- sf::st_sf(geometry = mainland_sf)
+
+stopifnot(inherits(mainland_sf, "sf"))
+stopifnot(!is.na(sf::st_crs(mainland_sf)))
+
+mainland_sf_raster_crs <- sf::st_transform(
+  sf::st_make_valid(mainland_sf),
+  crs = raster::wkt(rstack)
+)
+
+chile_mainland_sp <- as(mainland_sf_raster_crs, "Spatial")
+
+chile_bg_mask <- raster::mask(
+  raster::crop(valid_env_mask, chile_mainland_sp),
+  chile_mainland_sp
+)
+
+plot(chile_bg_mask, main = "Valid environmental background: mainland Chile")
+plot(chile_mainland_sp, add = TRUE, border = "black")
+
+# ---------------------------------------------------------------
+# 3. Save masks
+# ---------------------------------------------------------------
+dir.create(
+  "../Data/background_masks",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+raster::writeRaster(
+  valid_env_mask,
+  filename = "../Data/background_masks/valid_env_mask.tif",
+  format = "GTiff",
+  datatype = "INT2S",
+  NAflag = -9999,
+  overwrite = TRUE
+)
+
+raster::writeRaster(
+  chile_bg_mask,
+  filename = "../Data/background_masks/chile_mainland_bg_mask_v3.tif",
+  format = "GTiff",
+  datatype = "INT2S",
+  NAflag = -9999,
+  overwrite = TRUE
+)
+```
+
+
+## Native range mask
+RESOLVE Ecoregions 2017 dataset as a global delineation of 846 terrestrial ecoregions grouped into 14 terrestrial biomes
+```{r}
+birdlife_file <- "../Data/BirdLife/BOTW_2025.gpkg"
+
+ecoregion_file <- "../Data/Ecoregions2017/Ecoregions2017.shp"
+```
+
+Presence, Origin and Season codes
+Code	Term	Definition
+Origin1		
+1	Native	The species is/was native to the area.
+2	Reintroduced	The species is/was reintroduced within its known historical range through either direct or indirect human activity.
+3	Introduced	The species is/was introduced outside of its historical distribution range through either direct or indirect human activity. Does not include species subject to assisted colonisation.
+4	Vagrant	The species is/was recorded once or sporadically, but it is known not to be native to the area.
+5	Origin Uncertain	The species’s provenance in an area is not known (it may be native, reintroduced or introduced)
+6	Assisted Colonisation	Species subject to intentional movement and release outside its native range to reduce the extinction risk of the taxon.
+
+Presence1		
+1	Extant	The species is known or thought very likely to occur currently in the area, which encompasses localities with current or recent (last 20-30 years) records where suitable habitat at appropriate altitudes remains. Extant polygons can include inferred or spatially projected sites of present occurrence.
+2	Probably Extant	N.B. This code value has been discontinued for reasons of ambiguity.
+3	Possibly Extant	There is no record of the species in the area, but the species may possibly occur, based on the distribution of potentially suitable habitat at appropriate altitudes, although the area is beyond where the species is Extant (i.e., beyond the limits of known or likely records), and the degree of probability of the species occurring is lower (e.g., because the area is beyond a geographic barrier, or because the area represents a considerable extension beyond areas of known or probable occurrence).
+4	Possibly Extinct	The species was formerly known or thought very likely to occur in the area (post 1500 AD), but it is most likely now extirpated from the area because habitat loss and/or other threats are thought likely to have extirpated the species, and there have been no confirmed recent records despite searches.
+5	Extinct (post 1500)	The species was formerly known or thought very likely to occur in the area (post 1500 AD), but it has been confirmed that the species no longer occurs because exhaustive searches have failed to produce recent records, and the intensity and timing of threats could plausibly have extirpated the taxon.
+6	Presence Uncertain	A record exists of the species's presence in the area, but this record requires verification or is rendered questionable owing to uncertainty over the identity or authenticity of the record, or the accuracy of the location.
+
+
+		
+Season1,2		
+1	Resident	The species is/was known or thought very likely to be resident throughout the year.
+2	Breeding Season	The species is/was known or thought very likely to occur regularly during the breeding season and to breed or to be capable of breeding.
+3	Non-breeding Season 	The species is/was known or thought very likely to occur regularly during the non-breeding season. In the Eurasian and North American contexts, this encompasses ‘winter’.
+4	Passage	The species is/was known or thought very likely to occur regularly during a relatively short period(s) of the year on migration between breeding and non-breeding ranges.
+5	Seasonal Occurrence Uncertain	The species is/was present, but it is not known if it is present during part or all of the year.
+
+
+
+```{r}
+#job::job({
+# BirdLife range polygons
+bird_ranges <- terra::vect(birdlife_file)
+
+# RESOLVE / WWF terrestrial ecoregions
+ecoregions <- terra::vect(ecoregion_file)
+
+#})
+
+# Inspect field names before filtering
+names(bird_ranges)
+names(ecoregions)
+
+# Confirm the expected biome attribute exists
+unique(ecoregions$BIOME_NUM)
+unique(ecoregions$BIOME_NAME)
+
+# Check CRS
+terra::crs(bird_ranges)
+terra::crs(ecoregions)
+
+head(as.data.frame(bird_ranges)[, 1:10])
+
+#unique(bird_ranges$sci_name)
+#unique(bird_ranges$origin)
+#unique(bird_ranges$presence)
+#unique(bird_ranges$seasonal)
+```
+
+###helpers
+```{r}
+get_native_birdlife_range <- function(
+  sp,
+  bird_ranges,
+  sci_name_field = "sci_name",
+  origin_field = "origin",
+  presence_field = "presence",
+  native_code = 1,
+  presence_codes = c(1, 2)
+) {
+  
+  bird_attributes <- as.data.frame(bird_ranges)
+  
+  # Validate expected columns before subsetting
+  required_cols <- c(
+    sci_name_field,
+    origin_field,
+    presence_field
+  )
+  
+  missing_cols <- setdiff(required_cols, names(bird_attributes))
+  
+  if (length(missing_cols) > 0) {
+  stop(
+    "These fields were not found in bird_ranges: ",
+    paste(missing_cols, collapse = ", "),
+    ". Check names(bird_ranges) and update the field names in ",
+    "get_native_birdlife_range()."
+  )
+}
+  
+  # Select the native, extant / probably extant range polygons
+  keep <- bird_attributes[[sci_name_field]] == sp &
+    bird_attributes[[origin_field]] == native_code &
+    bird_attributes[[presence_field]] %in% presence_codes
+  
+  native_poly <- bird_ranges[keep, ]
+  
+  if (nrow(native_poly) == 0) {
+    stop(
+      "No native BirdLife polygons found for: ", sp,
+      ". Check species spelling and the BirdLife attribute codes."
+    )
+  }
+  
+  # Dissolve polygon boundaries across all selected native pieces
+  native_poly <- terra::aggregate(native_poly)
+  
+  # Fix geometry where possible
+  native_poly <- terra::makeValid(native_poly)
+  
+  return(native_poly)
+}
+```
+
+
+```{r}
+get_occupied_biomes <- function(
+  native_poly,
+  ecoregions,
+  biome_field = "BIOME_NUM"
+) {
+  
+  if (!biome_field %in% names(ecoregions)) {
+    stop(
+      "Biome field '", biome_field,
+      "' not found. Available fields: ",
+      paste(names(ecoregions), collapse = ", ")
+    )
+  }
+  
+  # Use one common CRS for spatial intersection
+  ecoregions_match <- ecoregions
+  
+  if (!terra::same.crs(native_poly, ecoregions_match)) {
+    ecoregions_match <- terra::project(
+      ecoregions_match,
+      terra::crs(native_poly)
+    )
+  }
+  
+  # Retain ecoregion pieces that overlap the native range
+  range_ecoregions <- terra::intersect(
+    ecoregions_match,
+    native_poly
+  )
+  
+  if (nrow(range_ecoregions) == 0) {
+    stop("No WWF/RESOLVE ecoregions overlap the native range.")
+  }
+  
+  occupied_biome_ids <- unique(
+    range_ecoregions[[biome_field]]
+  )
+  
+  occupied_biome_ids <- occupied_biome_ids[
+    !is.na(occupied_biome_ids)
+  ]
+  
+  return(occupied_biome_ids)
+}
+```
+
+### native background mask
+method = "conservative": use native range ∩ occupied biome polygons. This remains geographically restricted to the species’ documented native range.
+
+method = "all_occupied_biomes": use all global occurrences of biome categories present in the native range. This is much broader and generally not recommended without a stronger biogeographic restriction.
+
+```{r}
+make_native_biome_mask <- function(
+  sp,
+  bird_ranges,
+  ecoregions,
+  valid_env_mask,
+  rstack,
+  biome_field = "BIOME_NUM",
+  method = c("conservative", "all_occupied_biomes")
+) {
+  
+  method <- match.arg(method)
+  
+  # ---------------------------------------------------------------
+  # 1. Obtain the focal species' native BirdLife polygon
+  # ---------------------------------------------------------------
+  native_poly <- get_native_birdlife_range(
+    sp = sp,
+    bird_ranges = bird_ranges
+  )
+  
+  # ---------------------------------------------------------------
+  # 2. Identify biome classes overlapping the native range
+  # ---------------------------------------------------------------
+  occupied_biome_ids <- get_occupied_biomes(
+    native_poly = native_poly,
+    ecoregions = ecoregions,
+    biome_field = biome_field
+  )
+  
+  message(
+    sp,
+    " occupies biome(s): ",
+    paste(occupied_biome_ids, collapse = ", ")
+  )
+  
+  # ---------------------------------------------------------------
+  # 3. Make both vectors use the same CRS
+  # ---------------------------------------------------------------
+  ecoregions_match <- ecoregions
+  
+  if (!terra::same.crs(ecoregions_match, native_poly)) {
+    ecoregions_match <- terra::project(
+      ecoregions_match,
+      terra::crs(native_poly)
+    )
+  }
+  
+  # `geom = FALSE` is invalid for a SpatVector.
+  # Omit `geom` to retrieve only its attribute table.
+  ecoregion_attributes <- as.data.frame(ecoregions_match)
+  
+  # Use character matching to avoid integer-vs-character mismatches
+  keep_biomes <- as.character(
+    ecoregion_attributes[[biome_field]]
+  ) %in% as.character(occupied_biome_ids)
+  
+  selected_biomes <- ecoregions_match[keep_biomes, ]
+  
+  if (nrow(selected_biomes) == 0) {
+    stop(
+      "No ecoregion polygons found for the occupied biome IDs of: ",
+      sp,
+      ". Check the values in ecoregions[['",
+      biome_field,
+      "']]."
+    )
+  }
+  
+  # ---------------------------------------------------------------
+  # 4. Define the native accessible-area polygon
+  # ---------------------------------------------------------------
+  if (method == "conservative") {
+    
+    # Keep only areas that are both in the native range and in biome
+    # types represented in that range.
+    accessible_poly <- terra::intersect(
+      selected_biomes,
+      native_poly
+    )
+    
+  } else {
+    
+    # Broad option: all worldwide pieces of biome types represented
+    # in the native range.
+    accessible_poly <- selected_biomes
+  }
+  
+  if (nrow(accessible_poly) == 0) {
+    stop(
+      "Selected ecoregions do not intersect the native range for: ",
+      sp
+    )
+  }
+  
+  # Dissolve separate ecoregion pieces into a multipart polygon
+  accessible_poly <- terra::aggregate(accessible_poly)
+  accessible_poly <- terra::makeValid(accessible_poly)
+  
+  # ---------------------------------------------------------------
+  # 5. Match the climate-raster CRS and create the mask
+  # ---------------------------------------------------------------
+  accessible_poly <- terra::project(
+    accessible_poly,
+    raster::crs(rstack)
+  )
+  
+  accessible_poly_sp <- as(accessible_poly, "Spatial")
+  
+  native_bg_mask <- raster::mask(
+    raster::crop(valid_env_mask, accessible_poly_sp),
+    accessible_poly_sp
+  )
+  
+  # Store useful provenance information in the returned raster
+  attr(native_bg_mask, "occupied_biomes") <- occupied_biome_ids
+  attr(native_bg_mask, "method") <- method
+  
+  return(native_bg_mask)
+}
+```
+
+### try with 1 species
+```{r}
+sci_species
+test_species <- "Callipepla californica" #"Myiopsitta monachus"
+
+test_native_mask <- make_native_biome_mask(
+  sp = test_species,
+  bird_ranges = bird_ranges,
+  ecoregions = ecoregions,
+  valid_env_mask = valid_env_mask,
+  rstack = rstack,
+  biome_field = "BIOME_NUM",
+  method = "conservative"
+)
+
+plot(
+  test_native_mask,
+  main = paste("Native accessible area:", test_species)
+)
+attr(test_native_mask, "occupied_biomes")
+
+test_native_poly <- get_native_birdlife_range(
+  sp = test_species,
+  bird_ranges = bird_ranges
+)
+
+plot(test_native_poly, col = "grey80")
+```
+## Global invaded range mask
+
+the birdlife introduced polygon doesn't cover observed occurrences well. buffered hull: doesn't work well as buffering a hull fills the space between distant records. For monk parakeet also ocean as species is found in north america, CHile, europe, and new zealand,
+so use buffered time-informed mask instead. 
+
+
+```{r}
+make_global_buffer_bg_mask <- function(
+  sp,
+  occ_df,
+  firstrecordsXspecies,
+  valid_env_mask,
+  rstack = NULL,
+  invasion_speed_km_yr = 4.59,
+  analysis_year = 2024,
+  filename = ""
+) {
+  intro_year <- firstrecordsXspecies |>
+    dplyr::filter(scientific_name == sp) |>
+    dplyr::pull(avg_intro_year)
+
+  if (length(intro_year) != 1L ||
+      !is.finite(intro_year) ||
+      intro_year >= analysis_year) {
+    stop(
+      "Expected exactly one valid mean introduction year ",
+      "before analysis_year for: ", sp
+    )
+  }
+
+  if (length(invasion_speed_km_yr) != 1L ||
+      !is.finite(invasion_speed_km_yr) ||
+      invasion_speed_km_yr <= 0) {
+    stop("invasion_speed_km_yr must be one positive finite number.")
+  }
+
+  buffer_km <- invasion_speed_km_yr *
+    (analysis_year - intro_year)
+
+  # Clean coordinates before creating sf points.
+  occ_clean <- occ_df |>
+    dplyr::mutate(
+      lon = as.numeric(lon),
+      lat = as.numeric(lat)
+    ) |>
+    dplyr::filter(
+      is.finite(lon),
+      is.finite(lat),
+      dplyr::between(lon, -180, 180),
+      dplyr::between(lat, -90, 90)
+    ) |>
+    dplyr::distinct(lon, lat, .keep_all = TRUE)
+
+  if (nrow(occ_clean) == 0L) {
+    stop("No valid global invasive coordinates for: ", sp)
+  }
+
+  pts <- sf::st_as_sf(
+    occ_clean,
+    coords = c("lon", "lat"),
+    crs = 4326
+  )
+
+  old_s2 <- sf::sf_use_s2()
+  on.exit(sf::sf_use_s2(old_s2), add = TRUE)
+  sf::sf_use_s2(TRUE)
+
+  # Buffer every occurrence; retain the individual polygons.
+  buffers_sf <- sf::st_buffer(
+    pts,
+    dist = buffer_km * 1000
+  )
+
+  buffers_sf <- sf::st_wrap_dateline(
+    buffers_sf,
+    options = c("WRAPDATELINE=YES", "DATELINEOFFSET=180")
+  )
+
+  buffers_sf <- sf::st_transform(
+    buffers_sf,
+    sf::st_crs(raster::crs(valid_env_mask))
+  )
+
+  buffers_sp <- methods::as(buffers_sf, "Spatial")
+
+  env_crop <- raster::crop(
+    valid_env_mask,
+    buffers_sp
+  )
+
+  bg_mask <- raster::mask(
+    env_crop,
+    buffers_sp,
+    updatevalue = NA,
+    filename = filename
+  )
+
+  attr(bg_mask, "mean_introduction_year") <- intro_year
+  attr(bg_mask, "buffer_km") <- buffer_km
+
+  message(
+    sp, ": mean introduction year = ", intro_year,
+    "; buffer = ", round(buffer_km, 1), " km"
+  )
+
+  bg_mask
+}
+```
+
+### try with 1 species
+```{r}
+test_species <- sp
+
+test_occ <- pres_inv |>  # to get correct invaded mask for SDM pseudo-absence generation
+  dplyr::filter(scientific_name == test_species)
+
+stopifnot(nrow(test_occ) > 0L)
+stopifnot(all(c("lon", "lat") %in% names(test_occ)))
+
+ggplot(test_occ, aes(x=lon, y=lat)) +
+  geom_point()
+
+test_global_mask <- make_global_buffer_bg_mask(
+  sp = test_species,
+  occ_df = test_occ,
+  firstrecordsXspecies = firstrecordsXspecies,
+  valid_env_mask = valid_env_mask,
+  rstack = rstack,
+  filename = ""
+)
+
+# Check the year, distance, extent, and number of available cells.
+cat("Species:", test_species, "\n")
+cat(
+  "Mean introduction year:",
+  attr(test_global_mask, "mean_introduction_year"), "\n"
+)
+cat(
+  "Buffer distance (km):",
+  attr(test_global_mask, "buffer_km"), "\n"
+)
+print(raster::extent(test_global_mask))
+
+cat(
+  "Non-NA background cells:",
+  raster::cellStats(!is.na(test_global_mask), stat = "sum"),
+  "\n"
+)
+
+# Check whether occurrences fall on valid cells in the finished mask.
+occ_values <- raster::extract(
+  test_global_mask,
+  test_occ[, c("lon", "lat")]
+)
+
+cat(
+  "Occurrences on non-NA mask cells:",
+  sum(!is.na(occ_values)), "of", length(occ_values), "\n"
+)
+
+plot(
+  test_global_mask,
+  main = paste0(
+    test_species, " — ",
+    round(attr(test_global_mask, "buffer_km")), "-km buffers"
+  )
+)
+points(
+  test_occ$lon,
+  test_occ$lat,
+  pch = 16,
+  col = "red",
+  cex = 0.3
+)
+```
+
+
+
+
+
+
+
+
+## Time-informed chile mask
+
+
+```{r}
+make_time_buffer_bg_mask <- function(
+  occ_df,
+  year_first_introduction,
+  chile_bg_mask,
+  rstack,
+  invasion_speed_km_yr = 4.59,
+  analysis_year = 2024
+) {
+  
+  years_since_introduction <- analysis_year - year_first_introduction
+  
+  if (length(years_since_introduction) != 1 ||
+      is.na(years_since_introduction) ||
+      years_since_introduction <= 0) {
+    stop("Invalid introduction year.")
+  }
+  
+  buffer_km <- invasion_speed_km_yr * years_since_introduction
+  
+  pts <- sf::st_as_sf(
+    occ_df,
+    coords = c("lon", "lat"),
+    crs = 4326,
+    remove = FALSE
+  ) |>
+    dplyr::filter(
+      is.finite(lon),
+      is.finite(lat),
+      lon >= -180, lon <= 180,
+      lat >= -90, lat <= 90
+    ) |>
+    dplyr::distinct(lon, lat, .keep_all = TRUE)
+  
+  if (nrow(pts) == 0) {
+    stop("No valid occurrence coordinates available.")
+  }
+  
+  accessible_area_sf <- pts |>
+    sf::st_transform(6933) |>
+    sf::st_buffer(dist = buffer_km * 1000) |>
+    sf::st_union() |>
+    sf::st_make_valid() |>
+    sf::st_transform(raster::crs(rstack))
+  
+  accessible_area_sp <- accessible_area_sf |>
+    terra::vect() |>
+    as("Spatial")
+  
+  time_buffer_mask <- raster::mask(
+    raster::crop(chile_bg_mask, accessible_area_sp),
+    accessible_area_sp
+  )
+  
+  return(time_buffer_mask)
+}
+```
+
+
+### try with 1 species
+```{r}
+test_species <- "Myiopsitta monachus"
+test_chile_mask <-   make_time_buffer_bg_mask(
+      occ_df = inv_chile  |>
+         dplyr::filter(scientific_name == test_species),
+      year_first_introduction = introduction_years |>
+      dplyr::filter(scientific_name == test_species) |>
+      dplyr::pull(first_introduction_year),
+      chile_bg_mask = chile_bg_mask,
+      rstack = rstack,
+      invasion_speed_km_yr = 4.59,
+      analysis_year = 2024
+    )
+    
+
+plot(
+  test_chile_mask,
+  main = "Chile alien accessible area: Monk Parakeet"
+)
+
+```
+
+
+###loop over all 7 species for SDM background
+
+```{r}
+library(dplyr)
+library(terra)
+
+## Output directory for accessible-area masks
+mask_dir <- "D:/Analyses IEB/Data/background_masks/chile_masks"
+dir.create(mask_dir, recursive = TRUE, showWarnings = FALSE)
+
+## Species to process
+species <- sort(unique(inv_chile$species))
+
+## Optional: keep a record of processed species and output paths
+mask_log <- vector("list", length(species))
+
+for (i in seq_along(species)) {
+  
+  sp <- species[i]
+  
+  ## Make a filesystem-safe label, e.g. "Myiopsitta_monachus"
+  sp_label <- gsub("[^A-Za-z0-9_.-]+", "_", sp)
+  
+  cat("\nProcessing:", sp, "\n")
+  
+  ## Species-specific Chilean occurrences
+  invaded_sp <- inv_chile |>
+    dplyr::filter(species == sp)
+  
+  ## Skip species with too few Chilean records
+  if (nrow(invaded_sp) < 10) {
+    warning("Insufficient Chilean records for: ", sp, " (", nrow(invaded_sp), ")")
+    mask_log[[i]] <- data.frame(
+      species = sp,
+      mask_file = NA_character_,
+      n_occurrences = nrow(invaded_sp),
+      status = "insufficient_records"
+    )
+    next()
+  }
+  
+  ## Species-specific introduction year
+  intro_year <- introduction_years |>
+    dplyr::filter(species == sp) |>
+    dplyr::pull(first_introduction_year)
+  
+  if (length(intro_year) != 1 || is.na(intro_year)) {
+    warning("No unique Chile introduction year for: ", sp)
+    mask_log[[i]] <- data.frame(
+      species = sp,
+      mask_file = NA_character_,
+      n_occurrences = nrow(invaded_sp),
+      status = "missing_introduction_year"
+    )
+    next()
+  }
+  
+  ## Species-specific Chilean accessible-area mask
+  chile_bg_mask_sp <- make_time_buffer_bg_mask(
+    occ_df = invaded_sp,
+    year_first_introduction = intro_year,
+    chile_bg_mask = chile_bg_mask,
+    rstack = rstack,
+    invasion_speed_km_yr = 4.59,
+    analysis_year = 2024
+  )
+  
+  ## Ensure it is a single-layer binary mask
+  # if (terra::nlyr(chile_bg_mask_sp) != 1) {
+  #   stop("Expected a single-layer mask for: ", sp)
+  # }
+  
+  plot(
+   chile_bg_mask_sp,
+  main = paste(sp, "Chile accessible area")
+)
+  
+  names(chile_bg_mask_sp) <- "accessible_area"
+  
+  ## Save mask
+  mask_file <- file.path(
+    "D:/Analyses IEB/Data/background_masks/chile_masks",
+    paste0(sp_label, "_CL_accessible_area_mask.tif")
+  )
+  
+  terra::writeRaster(
+    chile_bg_mask_sp,
+    filename = mask_file,
+    overwrite = TRUE,
+    datatype = "INT1U",
+      wopt = list(
+    datatype = "INT1U",
+    gdal = c("COMPRESS=DEFLATE", "TILED=YES")
+  )
+
+  )
+  
+  cat("Saved:", mask_file, "\n")
+  
+  mask_log[[i]] <- data.frame(
+    scientific_name = sp,
+    mask_file = mask_file,
+    n_occurrences = nrow(invaded_sp),
+    introduction_year = intro_year,
+    status = "saved"
+  )
+}
+
+## Combine processing log
+mask_log_df <- dplyr::bind_rows(mask_log)
+
+## Save the processing log
+readr::write_csv(
+  mask_log_df,
+  file.path(mask_dir, "accessible_area_mask_log.csv")
+)
+```
+
+
+# functions
+
+## check scores
+Check both missing PCA scores and scores outside the grid 
+
+grid_native <- ecospat::ecospat.grid.clim.dyn(
+glob = pca$li,        #represents pooled background environmental scores.
+glob1 = bg_native_li, #range-specific environmental availability
+sp = native_li,       #represent occurrence scores
+R = 100)
+Registered S3 methods overwritten by 'adehabitatMA':
+method                       from
+print.SpatialPixelsDataFrame sp
+print.SpatialPixels          sp  Error in quantile.default(terra::extract(x.dens, x)[, 1], th) :
+missing values and NaN's not allowed if 'na.rm' is FALSE
+
+```{r}
+  check_scores <- function(x, name) {
+  x <- as.data.frame(x)[, 1:2, drop = FALSE]
+  cat(name,
+      "| rows:", nrow(x),
+      "| incomplete:", sum(!complete.cases(x)),
+      "| non-finite:", sum(!is.finite(as.matrix(x))),
+      "\n")
+  print(summary(x))
+}
+
+```
+
+
+## Project raster cell
+```{r}
+make_pca_raster <- function(chile_climate, pca, output_file) {
+  expected <- colnames(pca$tab)
+
+  stopifnot(
+    inherits(chile_climate, "SpatRaster"),
+    length(expected) == terra::nlyr(chile_climate),
+    setequal(names(chile_climate), expected)
+  )
+
+  # ade4::suprow() requires the PCA input variables in the same order.
+  chile_climate <- chile_climate[[expected]]
+
+  project_scores <- function(model, data) {
+    scores <- ade4::suprow(
+      model,
+      as.data.frame(data)
+    )$li
+
+    out <- as.data.frame(scores[, 1:2, drop = FALSE])
+    names(out) <- c("Axis1", "Axis2")
+    out
+  }
+
+  out <- terra::predict(
+    chile_climate,
+    model = pca,
+    fun = project_scores,
+    na.rm = TRUE,
+    filename = output_file,
+    overwrite = TRUE
+  )
+
+  names(out) <- c("Axis1", "Axis2")
+  out
+}
+```
+
+
+```{r}
+make_pca_raster_fast <- function(
+  rstack,
+  pca,
+  mask_polygon,
+  out_file = ""
+) {
+  
+  # Convert your RasterStack to a terra SpatRaster
+  env <- terra::rast(rstack)
+  
+  # Ensure environmental layer order matches the variables used in PCA
+  env <- env[[rownames(pca$co)]]
+  
+  # Match polygon CRS to the climate raster
+  mask_polygon <- terra::project(
+    mask_polygon,
+    terra::crs(env)
+  )
+  
+  # Critical speed-up: work only with mainland Chile
+  env_chile <- terra::crop(env, mask_polygon, mask = TRUE)
+  
+  # dudi.pca() uses centering and potentially scaling.
+  # Use exactly the centre/scale stored in the fitted PCA.
+  pca_center <- pca$cent
+  pca_scale <- pca$norm
+  
+  # PCA loadings: variables × retained axes
+  loadings <- pca$c1[, 1:2, drop = FALSE]
+  
+  # Ensure named vectors/matrix are aligned with raster layer order
+  pca_center <- pca_center[names(env_chile)]
+  pca_scale <- pca_scale[names(env_chile)]
+  loadings <- loadings[names(env_chile), , drop = FALSE]
+  
+  # PC score = sum_j [((x_j - centre_j) / scale_j) * loading_j]
+  #
+  # terra performs this cell-by-cell and supports large rasters
+  # without creating a giant matrix in R memory.
+  pc1 <- terra::rast(env_chile[[1]])
+  pc1[] <- 0
+  
+  pc2 <- terra::rast(env_chile[[1]])
+  pc2[] <- 0
+  
+  for (j in seq_len(terra::nlyr(env_chile))) {
+    
+    x_scaled <- (env_chile[[j]] - pca_center[j]) / pca_scale[j]
+    
+    pc1 <- pc1 + x_scaled * loadings[j, 1]
+    pc2 <- pc2 + x_scaled * loadings[j, 2]
+  }
+  
+  names(pc1) <- "PC1"
+  names(pc2) <- "PC2"
+  
+  pca_raster <- c(pc1, pc2)
+  
+  # Write the result to disk so terra does not retain it all in RAM
+  if (nzchar(out_file)) {
+    
+    dir.create(dirname(out_file), recursive = TRUE, showWarnings = FALSE)
+    
+    pca_raster <- terra::writeRaster(
+      pca_raster,
+      filename = out_file,
+      overwrite = TRUE,
+      wopt = list(
+        datatype = "FLT4S",
+        gdal = c("COMPRESS=LZW")
+      )
+    )
+  }
+  
+  return(pca_raster)
+}
+```
+
+### chile
+```{r}
+
+# Chile climate raster with the same layers used in rstack,
+# restricted to your checked mainland background mask.
+chile_climate <- raster::mask(
+  raster::crop(rstack, chile_bg_mask),
+  chile_bg_mask
+)
+
+env_pca_raster <- make_pca_raster(
+  chile_climate = terra::rast(chile_climate),
+  pca = pca,
+  output_file = file.path(
+    "niche results_v3",
+    paste0(gsub(" ", "_", sp), "_", label, "_PCA_axes.tif")
+  )
+)
+
+terra::nlyr(env_pca_raster)
+names(env_pca_raster)
+```
+
+
+# Run X species
+in order of year introduced: rock pigeon, shiny cowbird (bona), cali quail, pheasatn, sparrow, duck, mopa, screaming (rufo)
+```{r}
+sci_species
+
+
+sp <-  #"Callipepla californica" #"Passer domesticus" #"Myiopsitta monachus" # "Cairina moschata" #"Phasianus colchicus" #"Columba livia" #"Molothrus bonariensis" #"Molothrus rufoaxillaris"
+
+safe_sp <- gsub("[^A-Za-z0-9_-]+", "_", sp)
+
+
+```
+
+"Molothrus rufoaxillaris" invaded global = invaded chile (no other invasive records besides chile)
+"Molothrus bonariensis" native range bg includes chile, so exclude as literature are not conclusive whether it is native vs non-native species. 
+
+### native vs global
+```{r}
+
+
+label <- "native_vs_global"
+
+
+ native_sp <- nativas |>
+    dplyr::filter(scientific_name == sp)
+  
+ unique(native_sp$scientific_name)
+ 
+ invaded_sp <- inv_global |>
+    dplyr::filter(scientific_name == sp)
+  
+ unique(invaded_sp$scientific_name) 
+ 
+ if (nrow(native_sp) < 10 || nrow(invaded_sp) < 10) {
+    cat("❌ Datos insuficientes para:", sp, label, "\n")
+    return(NULL)
+  }
+  
+  
+    # Ensure occurrence coordinates are plain numeric matrices
+native_xy <- as.matrix(
+  native_sp |>
+    dplyr::select(lon, lat) |>
+    dplyr::mutate(
+      lon = as.numeric(lon),
+      lat = as.numeric(lat)
+    )
+)
+
+invaded_xy <- as.matrix(
+  invaded_sp |>
+    dplyr::select(lon, lat) |>
+    dplyr::mutate(
+      lon = as.numeric(lon),
+      lat = as.numeric(lat)
+    )
+)
+
+# Remove rows with missing or invalid coordinates
+native_xy <- native_xy[
+  is.finite(native_xy[, 1]) &
+    is.finite(native_xy[, 2]),
+  ,
+  drop = FALSE
+]
+
+invaded_xy <- invaded_xy[
+  is.finite(invaded_xy[, 1]) &
+    is.finite(invaded_xy[, 2]),
+  ,
+  drop = FALSE
+]
+
+if (nrow(native_xy) < 10 || nrow(invaded_xy) < 10) {
+  cat("❌ Fewer than 10 valid coordinates for:", sp, label, "\n")
+  return(NULL)
+}
+  
+  
+# ---------------------------------------------------------------
+# Species-specific accessible-area masks
+# ---------------------------------------------------------------
+
+# Native accessible area: BirdLife native range, restricted by
+  # environmental validity and the occupied biome framework
+  native_bg_mask <- make_native_biome_mask(
+    sp = sp,
+    bird_ranges = bird_ranges,
+    ecoregions = ecoregions,
+    valid_env_mask = valid_env_mask,
+    rstack = rstack,
+    biome_field = "BIOME_NUM",
+    method = "conservative"
+  )
+
+plot(
+  native_bg_mask,
+  main = paste("Native accessible area:", sp)
+)
+
+
+# Invaded accessible area depends on the comparison
+  intro_year <- firstrecordsXspecies |>
+  dplyr::filter(scientific_name == sp) |>
+  dplyr::pull(avg_intro_year)
+
+if (length(intro_year) != 1L ||
+    !is.finite(intro_year) ||
+    intro_year >= 2024) {
+  stop(
+    "Expected exactly one valid global mean introduction year for: ",
+    sp
+  )
+}
+
+buffer_km <- 4.59 * (2024 - intro_year)
+
+cat(
+  "Species:", sp,
+  "| mean global introduction year:", intro_year,
+  "| global buffer (km):", round(buffer_km, 1),
+  "\n"
+)
+
+raster::rasterOptions(progress = "text", timer = TRUE)
+
+start_time <- Sys.time() 
+
+safe_label <- gsub("[^A-Za-z0-9_-]+", "_", label)
+
+mask_filename <- file.path(
+  "D:/Analyses IEB/Data/background_masks",
+  paste0(safe_sp, "_", safe_label, "_bg_updated.tif")
+)
+
+
+invaded_bg_mask <- make_global_buffer_bg_mask(
+  sp = sp,
+  occ_df = invaded_sp,
+  firstrecordsXspecies = firstrecordsXspecies,
+  valid_env_mask = valid_env_mask,
+  rstack = rstack,
+  filename = mask_filename
+)
+
+
+difftime(Sys.time(), start_time, units = "mins")
+ 
+plot(invaded_bg_mask, main = paste(sp, label))
+points(invaded_xy, col = "red", pch = 16, cex = 0.3)
+
+# zoom <- raster::extent(-125, -110, 30, 50)
+# check_zoom <- raster::crop(invaded_bg_mask, zoom)
+# 
+# cat(
+#   "Retained cells in local zoom:",
+#   raster::cellStats(!is.na(check_zoom), "sum"),
+#   "\n"
+# )
+# 
+# plot(!is.na(check_zoom), main = paste(sp, "invaded background"),
+#      legend = FALSE)
+
+cat("\nSpecies:", sp, "| label:", label,
+    "\nInvaded records:", nrow(invaded_sp),
+    "\nBackground non-NA cells:", raster::ncell(invaded_bg_mask) -
+      raster::cellStats(is.na(invaded_bg_mask), "sum"),
+    "\nMask extent:", as.character(raster::extent(invaded_bg_mask)),
+    "\nXY longitude range:", paste(range(invaded_xy[, 1], na.rm = TRUE),
+                                   collapse = " to "),
+    "\nXY latitude range:", paste(range(invaded_xy[, 2], na.rm = TRUE),
+                                  collapse = " to "), "\n")
+
+
+
+  # ---------------------------------------------------------------
+  # 1. Sample the two background environments and extract climates
+  # ---------------------------------------------------------------
+
+  # native range
+  set.seed(123)
+  
+ bg_native <- dismo::randomPoints(
+  mask = native_bg_mask,
+  n = 10000,
+  p = native_xy,
+  excludep = TRUE,
+  tryf=10
+)
+ 
+ nrow(bg_native)
+   
+    env_native <- raster::extract(rstack, bg_native)
+  pres_native <- raster::extract(
+     rstack,
+     native_xy
+)
+   env_native <- as.data.frame(env_native)
+   pres_native <- as.data.frame(pres_native)
+   env_native <- env_native[complete.cases(env_native), , drop = FALSE]
+   pres_native <- pres_native[complete.cases(pres_native), , drop = FALSE]
+   
+   # invaded range
+ bg_inv <- dismo::randomPoints(
+  mask = invaded_bg_mask,
+  n = 10000,
+  p = invaded_xy,
+  excludep = TRUE,
+  tryf=100
+)
+
+
+nrow(bg_inv)
+
+     env_inv <- raster::extract(rstack, bg_inv)
+   pres_inv <- raster::extract(
+     rstack,
+     invaded_xy
+)
+  env_inv <- as.data.frame(env_inv)
+  pres_inv <- as.data.frame(pres_inv)
+  env_inv <- env_inv[complete.cases(env_inv), , drop = FALSE]
+  pres_inv <- pres_inv[complete.cases(pres_inv), , drop = FALSE]
+  
+  if (nrow(pres_native) < 10 || nrow(pres_inv) < 10) {
+    cat("❌ Datos ambientales insuficientes para:", sp, label, "\n")
+    return(NULL)
+  }
+  
+  # ---------------------------------------------------------------
+  # 2. PCA in environmental space
+  # ---------------------------------------------------------------
+  ambiente <- rbind(env_native, env_inv)
+  
+  pca <- ade4::dudi.pca(
+    ambiente,
+    scannf = FALSE,
+    nf = 2
+  )
+  
+  native_li <- ade4::suprow(pca, pres_native)$li
+  inv_li <- ade4::suprow(pca, pres_inv)$li
+  
+  bg_native_li <- ade4::suprow(pca, env_native)$li
+  bg_inv_li <- ade4::suprow(pca, env_inv)$li
+  
+  
+  # ---------------------------------------------------------------
+  # 3. Build gridded niches and calculate dynamics
+  # ---------------------------------------------------------------
+    grid_native <- ecospat::ecospat.grid.clim.dyn(
+    glob = pca$li,        #represents pooled background environmental scores.
+    glob1 = bg_native_li, #range-specific environmental availability
+    sp = native_li,       #represent occurrence scores
+    R = 100
+    #,
+    #extend.extent = c(0, 0, -2, 0)  #x-min, x-max, y-min, y-max; same as for invaded
+  )
+  
+  
+    grid_inv <- ecospat::ecospat.grid.clim.dyn(
+    glob = pca$li,
+    glob1 = bg_inv_li,
+    sp = inv_li,
+    R = 100
+    #,
+    #extend.extent = c(0, 0, -2, 0) 
+  )
+  
+ 
+  dyn <- ecospat::ecospat.niche.dyn.index(
+    grid_native,
+    grid_inv,
+    intersection = FALSE
+  )
+  
+  set.seed(7)
+  sim_test <- ecospat::ecospat.niche.similarity.test(
+    z1 = grid_native,
+    z2 = grid_inv,
+    rep = 1000,
+    rand.type = 1
+  )
+  
+  tabla <- data.frame(
+    Species = sp,
+    Comparison= label,
+    SchoenerD = round(as.numeric(sim_test$obs["D"]), 2),
+    p_D = round(as.numeric(sim_test$p.D), 4),
+    HellingerI = round(as.numeric(sim_test$obs["I"]), 2),
+    p_I = round(as.numeric(sim_test$p.I), 4),
+    Expansion = round(as.numeric(dyn$dynamic.index.w["expansion"]), 2),
+    Stability = round(as.numeric(dyn$dynamic.index.w["stability"]), 2),
+    Unfilling = round(as.numeric(dyn$dynamic.index.w["unfilling"]), 2)
+  )
+  
+  sp_file <- gsub(" ", "_", sp)
+  
+  write.csv(
+    tabla,
+    file = file.path(
+      "niche results_v3",
+      paste0(sp_file, "_", label, "_summary.csv")
+    ),
+    row.names = FALSE
+  )
+  
+    # with pioneering and abandonment
+  category_freq <- terra::freq(dyn$dyn)
+
+category_counts <- setNames(
+  rep(0, 5),
+  as.character(1:5)
+)
+
+matched <- match(
+  as.character(category_freq$value),
+  names(category_counts)
+)
+
+present <- !is.na(matched)
+
+category_counts[matched[present]] <-
+  category_freq$count[present]
+
+total_classified <- sum(category_counts)
+
+if (total_classified == 0) {
+  stop("No PCA-grid cells classified into niche categories 1–5.")
+}
+
+category_prop <- category_counts / total_classified
+
+table <- data.frame(
+  Species = sp,
+  Comparison = label,
+  SchoenerD = round(as.numeric(sim_test$obs["D"]), 2),
+  p_D = round(as.numeric(sim_test$p.D), 4),
+  HellingerI = round(as.numeric(sim_test$obs["I"]), 2),
+  p_I = round(as.numeric(sim_test$p.I), 4),
+  Expansion = round(
+    as.numeric(dyn$dynamic.index.w["expansion"]), 2
+  ),
+  Stability = round(
+    as.numeric(dyn$dynamic.index.w["stability"]), 2
+  ),
+  Unfilling = round(
+    as.numeric(dyn$dynamic.index.w["unfilling"]), 2
+  ),
+  Abandonment_grid_prop = round(category_prop["1"], 2),
+  Pioneering_grid_prop = round(category_prop["5"], 2),
+  row.names = NULL
+)
+  
+  write.csv(
+    table,
+    file = file.path(
+      "niche results_v3",
+      paste0(sp_file, "_", label, "_summary_complete.csv")
+    ),
+    row.names = FALSE
+  )  
+  
+  
+  # ---------------------------------------------------------------
+  # 4. Environmental-space niche-dynamics plot
+  # ---------------------------------------------------------------
+  pdf(
+    file.path(
+      "niche results_v3",
+      paste0(sp_file, "_", label, "_niche.pdf")
+    ),
+    width = 8,
+    height = 6
+  )
+  
+  ecospat::ecospat.plot.niche.dyn(
+    grid_native,
+    grid_inv,
+    intersection = 0.05,
+    interest = 2,
+    quant = 0.9,
+    title = paste(sp, "-", label),
+    name.axis1 = "PC1",
+    name.axis2 = "PC2",
+    col.exp = "#D95F02",
+    col.unf = "#1B9E77",
+    col.stab = "#7570B3",
+    col.abn = "#A6D96A",
+    col.pio = "#E7298A",
+    col.NA = "grey85",
+    colZ1 = "#1F78B4",
+    colZ2 = "#E31A1C",
+    transparency = 60
+    #add = FALSE  # TRUE
+  )
+  
+  dev.off()
+  
+  # ---------------------------------------------------------------
+  # 5. Plot raw PCA
+  # ---------------------------------------------------------------
+  pdf(file.path("niche results_v3", 
+                paste0(sp_file, "_", label, "_PCA.pdf")), width = 8, height = 6)
+
+  plot(
+  native_li[,1], native_li[,2],
+  pch = 16, cex = 0.35,
+  col = rgb(0, 0, 1, 0.18),
+  xlab = "PC1", ylab = "PC2",
+  main = "Niche dynamics with raw PCA scores"
+)
+
+points(
+  inv_li[,1], inv_li[,2],
+  pch = 16, cex = 0.35,
+  col = rgb(1, 0, 0, 0.18)
+)
+
+legend(
+  "topright",
+  legend = c("Native", "Invaded"),
+  col = c(rgb(0, 0, 1, 0.18), rgb(1, 0, 0, 0.18)),
+  pch = 16,
+  bty = "n"
+)
+ dev.off()
+ 
+  # ---------------------------------------------------------------
+  # 6. Plot PCA variance
+  # ---------------------------------------------------------------
+ 
+ # Percentage of PCA variance represented by each axis
+pct <- 100 * pca$eig / sum(pca$eig)
+
+# Variable correlations with PC1 and PC2
+round(pca$co[, 1:2, drop = FALSE], 2)
+
+pdf(file.path("niche results_v3", 
+                paste0(sp_file, "_", label, "_PCAcorrelation.pdf")), width = 8, height = 6)
+
+# Correlation circle
+ade4::s.corcircle(
+  pca$co,
+  xax = 1,
+  yax = 2,
+  clabel = 1,
+  sub = sprintf(
+    "PC1 (%.1f%%) and PC2 (%.1f%%)",
+    pct[1], pct[2]
+  )
+)
+
+dev.off()
+  
+
+
+```
+
+
+
+### native vs chile
+
+native range is the same as natve-vs-global comparison, therefore commented out, until PCA making
+
+```{r}
+
+label <- "native_vs_Chile"
+
+
+ # native_sp <- nativas |>
+ #    dplyr::filter(scientific_name == sp)
+  
+  invaded_sp <- inv_chile  |>
+    dplyr::filter(scientific_name == sp)
+ 
+  if (nrow(native_sp) < 10 || nrow(invaded_sp) < 10) {
+    cat("❌ Datos insuficientes para:", sp, label, "\n")
+    return(NULL)
+  }
+  
+  
+# ---------------------------------------------------------------
+# Species-specific accessible-area masks
+# ---------------------------------------------------------------
+
+# Native accessible area: BirdLife native range, restricted by
+  # environmental validity and the occupied biome framework
+  
+  # native_bg_mask <- make_native_biome_mask(
+  #   sp = sp,
+  #   bird_ranges = bird_ranges,
+  #   ecoregions = ecoregions,
+  #   valid_env_mask = valid_env_mask,
+  #   rstack = rstack,
+  #   biome_field = "BIOME_NUM",
+  #   method = "conservative"
+  # )
+
+# Invaded accessible area depends on the comparison
+
+    
+    intro_year <- introduction_years |>
+      dplyr::filter(scientific_name == sp) |>
+      dplyr::pull(first_introduction_year)
+    
+    if (length(intro_year) != 1 || is.na(intro_year)) {
+      stop(
+        "No unique Chile introduction year found for species: ",
+        sp
+      )
+    }
+    
+    invaded_bg_mask <- make_time_buffer_bg_mask(
+      occ_df = invaded_sp,
+      year_first_introduction = intro_year,
+      chile_bg_mask = chile_bg_mask,
+      rstack = rstack,
+      invasion_speed_km_yr = 4.59,
+      analysis_year = 2024
+    )
+    
+
+  # ---------------------------------------------------------------
+  # 1. Sample the two background environments and extract climates
+  # ---------------------------------------------------------------
+  # Ensure occurrence coordinates are plain numeric matrices
+# native_xy <- as.matrix(
+#   native_sp |>
+#     dplyr::select(lon, lat) |>
+#     dplyr::mutate(
+#       lon = as.numeric(lon),
+#       lat = as.numeric(lat)
+#     )
+# )
+
+
+
+# Remove rows with missing or invalid coordinates
+# native_xy <- native_xy[
+#   is.finite(native_xy[, 1]) &
+#     is.finite(native_xy[, 2]),
+#   ,
+#   drop = FALSE
+# ]
+
+invaded_xy <- as.matrix(
+  invaded_sp |>
+    dplyr::select(lon, lat) |>
+    dplyr::mutate(
+      lon = as.numeric(lon),
+      lat = as.numeric(lat)
+    )
+)
+    
+invaded_xy <- invaded_xy[
+  is.finite(invaded_xy[, 1]) &
+    is.finite(invaded_xy[, 2]),
+  ,
+  drop = FALSE
+]
+
+if (nrow(native_xy) < 10 || nrow(invaded_xy) < 10) {
+  cat("❌ Fewer than 10 valid coordinates for:", sp, label, "\n")
+  return(NULL)
+}
+
+cat("\nSpecies:", sp, "| label:", label,
+    "\nInvaded records:", nrow(invaded_sp),
+    "\nBackground non-NA cells:", raster::ncell(invaded_bg_mask) -
+      raster::cellStats(is.na(invaded_bg_mask), "sum"),
+    "\nMask extent:", as.character(raster::extent(invaded_bg_mask)),
+    "\nXY longitude range:", paste(range(invaded_xy[, 1], na.rm = TRUE),
+                                   collapse = " to "),
+    "\nXY latitude range:", paste(range(invaded_xy[, 2], na.rm = TRUE),
+                                  collapse = " to "), "\n")
+
+plot(invaded_bg_mask, main = paste(sp, label))
+points(invaded_xy, col = "red", pch = 16, cex = 0.3)
+
+range(invaded_sp$lon)
+range(invaded_sp$lat)
+
+cat("BEFORE randomPoints:",
+    "label =", label,
+    "| invaded_sp rows =", nrow(invaded_sp),
+    "| mask extent =", as.character(raster::extent(invaded_bg_mask)),
+    "\n")
+
+  # sample background environments
+  set.seed(123)
+  
+  
+#  bg_native <- dismo::randomPoints(
+#   mask = native_bg_mask,
+#   n = 10000,
+#   p = native_xy,
+#   excludep = TRUE,
+#   tryf=10
+# )
+ 
+bg_inv <- dismo::randomPoints(
+  mask = invaded_bg_mask,
+  n = 10000,
+  p = invaded_xy,
+  excludep = TRUE,
+  tryf=10
+)
+
+nrow(bg_native)
+nrow(bg_inv)
+
+if (nrow(bg_native) < 1000 || nrow(bg_inv) < 1000) {
+  stop(
+    "Too few background points were sampled for: ", sp,
+    " (", label, "). Check the accessible-area mask."
+  )
+}
+  
+ #  env_native <- raster::extract(rstack, bg_native)
+  env_inv <- raster::extract(rstack, bg_inv)
+  
+# pres_native <- raster::extract(
+#   rstack,
+#   native_xy
+# )
+
+pres_inv <- raster::extract(
+  rstack,
+  invaded_xy
+)
+  
+  #env_native <- as.data.frame(env_native)
+  env_inv <- as.data.frame(env_inv)
+  #pres_native <- as.data.frame(pres_native)
+  pres_inv <- as.data.frame(pres_inv)
+  
+  # Remove incomplete climate records before fitting / projecting the PCA
+  #env_native <- env_native[complete.cases(env_native), , drop = FALSE]
+  env_inv <- env_inv[complete.cases(env_inv), , drop = FALSE]
+  #pres_native <- pres_native[complete.cases(pres_native), , drop = FALSE]
+  pres_inv <- pres_inv[complete.cases(pres_inv), , drop = FALSE]
+  
+  if (nrow(pres_native) < 10 || nrow(pres_inv) < 10) {
+    cat("❌ Datos ambientales insuficientes para:", sp, label, "\n")
+    return(NULL)
+  }
+  
+  # ---------------------------------------------------------------
+  # 2. PCA in environmental space
+  # ---------------------------------------------------------------
+  ambiente <- rbind(env_native, env_inv)
+  
+  pca <- ade4::dudi.pca(
+    ambiente,
+    scannf = FALSE,
+    nf = 2
+  )
+  
+  native_li <- ade4::suprow(pca, pres_native)$li
+  inv_li <- ade4::suprow(pca, pres_inv)$li
+  
+  bg_native_li <- ade4::suprow(pca, env_native)$li
+  bg_inv_li <- ade4::suprow(pca, env_inv)$li
+  
+
+check_scores(pca$li,       "PCA global background")
+check_scores(bg_native_li, "Native background")
+check_scores(native_li,    "Native occurrences")
+check_scores(bg_inv_li, "Nonnative background")
+check_scores(inv_li,    "nonnative occurrences")
+
+  lapply(list(pca$li, bg_inv_li, inv_li), colnames)
+
+for (j in 1:2) {
+  cat("Axis", j,
+      "| global:", paste(range(pca$li[, j], na.rm = TRUE), collapse = " to "),
+      "| native bg:", paste(range(bg_native_li[, j], na.rm = TRUE), collapse = " to "),
+      "| native occ:", paste(range(native_li[, j], na.rm = TRUE), collapse = " to "),
+      "\n")
+}
+
+
+  # ---------------------------------------------------------------
+  # 3. Build gridded niches and calculate dynamics
+  # ---------------------------------------------------------------
+
+  #m.rufoaxillaris_extent <- c(0, 0, 0, 0.7) 
+  #m.bonorariensis_extent <- c(0, 0.2, 0, 0)
+  shared_extent <- m.bonorariensis_extent
+
+  grid_native <- ecospat::ecospat.grid.clim.dyn(
+    glob = pca$li,        #represents pooled background environmental scores.
+    glob1 = bg_native_li, #range-specific environmental availability
+    sp = native_li,       #represent occurrence scores
+    #extend.extent = shared_extent,  #x-min, x-max, y-min, y-max; same as for invaded
+    R = 100
+  )
+  
+  grid_inv <- ecospat::ecospat.grid.clim.dyn(
+    glob = pca$li,
+    glob1 = bg_inv_li,
+    sp = inv_li,
+    #extend.extent = shared_extent,
+    R = 100
+  )
+  
+  dyn <- ecospat::ecospat.niche.dyn.index(
+    grid_native,
+    grid_inv,
+    intersection = FALSE
+  )
+  
+  set.seed(7)
+  sim_test <- ecospat::ecospat.niche.similarity.test(
+    z1 = grid_native,
+    z2 = grid_inv,
+    rep = 1000,
+    rand.type = 1
+  )
+  
+  unique(dyn$dynamic.index.w)
+  
+  tabla <- data.frame(
+    Species = sp,
+    Comparison= label,
+    SchoenerD = round(as.numeric(sim_test$obs["D"]), 2),
+    p_D = round(as.numeric(sim_test$p.D), 4),
+    HellingerI = round(as.numeric(sim_test$obs["I"]), 2),
+    p_I = round(as.numeric(sim_test$p.I), 4),
+    Expansion = round(as.numeric(dyn$dynamic.index.w["expansion"]), 2),
+    Stability = round(as.numeric(dyn$dynamic.index.w["stability"]), 2),
+    Unfilling = round(as.numeric(dyn$dynamic.index.w["unfilling"]), 2)
+  )
+  
+  sp_file <- gsub(" ", "_", sp)
+  
+  write.csv(
+    tabla,
+    file = file.path(
+      "niche results_v3",
+      paste0(sp_file, "_", label, "_summary.csv")
+    ),
+    row.names = FALSE
+  )
+  
+  # with pioneering and abandonment
+  category_freq <- terra::freq(dyn$dyn)
+
+category_counts <- setNames(
+  rep(0, 5),
+  as.character(1:5)
+)
+
+matched <- match(
+  as.character(category_freq$value),
+  names(category_counts)
+)
+
+present <- !is.na(matched)
+
+category_counts[matched[present]] <-
+  category_freq$count[present]
+
+total_classified <- sum(category_counts)
+
+if (total_classified == 0) {
+  stop("No PCA-grid cells classified into niche categories 1–5.")
+}
+
+category_prop <- category_counts / total_classified
+
+table <- data.frame(
+  Species = sp,
+  Comparison = label,
+  SchoenerD = round(as.numeric(sim_test$obs["D"]), 2),
+  p_D = round(as.numeric(sim_test$p.D), 4),
+  HellingerI = round(as.numeric(sim_test$obs["I"]), 2),
+  p_I = round(as.numeric(sim_test$p.I), 4),
+  Expansion = round(
+    as.numeric(dyn$dynamic.index.w["expansion"]), 2
+  ),
+  Stability = round(
+    as.numeric(dyn$dynamic.index.w["stability"]), 2
+  ),
+  Unfilling = round(
+    as.numeric(dyn$dynamic.index.w["unfilling"]), 2
+  ),
+  Abandonment_grid_prop = round(category_prop["1"], 2),
+  Pioneering_grid_prop = round(category_prop["5"], 2),
+  row.names = NULL
+)
+  
+  write.csv(
+    table,
+    file = file.path(
+      "niche results_v3",
+      paste0(sp_file, "_", label, "_summary_complete.csv")
+    ),
+    row.names = FALSE
+  )  
+  
+  # ---------------------------------------------------------------
+  # 4. Environmental-space niche-dynamics plot
+  # ---------------------------------------------------------------
+  pdf(
+    file.path(
+      "niche results_v3",
+      paste0(sp_file, "_", label, "_niche.pdf")
+    ),
+    width = 8,
+    height = 6
+  )
+  
+  ecospat::ecospat.plot.niche.dyn(
+    grid_native,
+    grid_inv,
+    intersection = 0.05,
+    interest = 2,
+    quant = 0.9,
+    title = paste(sp, "-", label),
+    name.axis1 = "PC1",
+    name.axis2 = "PC2",
+    col.exp = "#D95F02",
+    col.unf = "#1B9E77",
+    col.stab = "#7570B3",
+    col.abn = "#A6D96A",
+    col.pio = "#E7298A",
+    col.NA = "grey85",
+    colZ1 = "#1F78B4",
+    colZ2 = "#E31A1C",
+    transparency = 60
+    #add = FALSE  # TRUE
+  )
+  
+  dev.off()
+  
+  # ---------------------------------------------------------------
+  # 5. Plot raw PCA
+  # ---------------------------------------------------------------
+  pdf(file.path("niche results_v3", 
+                paste0(sp_file, "_", label, "_PCA.pdf")), width = 8, height = 6)
+
+  plot(
+  native_li[,1], native_li[,2],
+  pch = 16, cex = 0.35,
+  col = rgb(0, 0, 1, 0.18),
+  xlab = "PC1", ylab = "PC2",
+  main = "Niche dynamics with raw PCA scores"
+)
+
+points(
+  inv_li[,1], inv_li[,2],
+  pch = 16, cex = 0.35,
+  col = rgb(1, 0, 0, 0.18)
+)
+
+legend(
+  "topright",
+  legend = c("Native", "Invaded"),
+  col = c(rgb(0, 0, 1, 0.18), rgb(1, 0, 0, 0.18)),
+  pch = 16,
+  bty = "n"
+)
+ dev.off()
+ 
+   # ---------------------------------------------------------------
+  # 6. Plot PCA variance
+  # ---------------------------------------------------------------
+ 
+ # Percentage of PCA variance represented by each axis
+pct <- 100 * pca$eig / sum(pca$eig)
+
+# Variable correlations with PC1 and PC2
+round(pca$co[, 1:2, drop = FALSE], 2)
+
+pdf(file.path("niche results_v3", 
+                paste0(sp_file, "_", label, "_PCAcorrelation.pdf")), width = 8, height = 6)
+
+# Correlation circle
+ade4::s.corcircle(
+  pca$co,
+  xax = 1,
+  yax = 2,
+  clabel = 1,
+  sub = sprintf(
+    "PC1 (%.1f%%) and PC2 (%.1f%%)",
+    pct[1], pct[2]
+  )
+)
+
+dev.off()
+  
+ 
+
+  # ---------------------------------------------------------------
+# 6. Geographic niche-dynamics maps: Chile comparison only
+# ---------------------------------------------------------------
+
+# Create mainland-Chile PC1 / PC2 rasters for THIS fitted PCA
+
+out_dir <- "niche results_v3"
+#dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+sp_file <- gsub(" ", "_", sp)
+
+pca_file <- file.path(
+  out_dir,
+  paste0(sp_file, "_", label, "_PC_scores_mainland_Chile.tif")
+)
+
+# Rebuild when the PCA/background/occurrences have changed.
+# A TIFF from another comparison may have the right layer names
+# but represent different PCA axes.
+rebuild_pca_raster <- TRUE
+
+if (rebuild_pca_raster) {
+  if (file.exists(pca_file)) unlink(pca_file)
+
+  env_pca_raster <- make_pca_raster_fast(
+    rstack = rstack,
+    pca = pca,
+    mask_polygon = terra::vect(mainland_sf),
+    out_file = pca_file
+  )
+} else {
+  env_pca_raster <- terra::rast(pca_file)
+}
+
+stopifnot(
+  inherits(env_pca_raster, "SpatRaster"),
+  terra::nlyr(env_pca_raster) == 2
+)
+
+names(env_pca_raster) <- c("Axis1", "Axis2")
+
+
+# Look up each Chile cell's niche category in PCA space
+# dyn must be the one-layer PCA-space category raster you inspected:
+# codes 0, 1, 2, 3 and 5; extent matching grid_native$z.
+
+niche_result <- ecospat::ecospat.niche.dyn.index(
+  grid_native,
+  grid_inv,
+  intersection = 0
+)
+
+niche_categories_pca <- niche_result$dyn
+print(terra::freq(niche_categories_pca))
+
+class(niche_categories_pca)
+names(niche_categories_pca)
+
+stopifnot(
+  inherits(niche_categories_pca, "SpatRaster"),
+  terra::nlyr(niche_categories_pca) == 1,
+  terra::compareGeom(
+    niche_categories_pca,
+    grid_native$z,
+    stopOnError = FALSE
+  )
+)
+
+lookup_niche_category <- function(model, data) {
+  xy <- as.matrix(data[, c("Axis1", "Axis2"), drop = FALSE])
+  terra::extract(model, xy)[, 1]
+}
+
+niche_file <- file.path(
+  out_dir,
+  paste0(sp_file, "_", label, "_niche_dynamics_mainland_Chile.tif")
+)
+
+niche_dynamics_chile <- terra::predict(
+  env_pca_raster,
+  model = niche_categories_pca,
+  fun = lookup_niche_category,
+  na.rm = TRUE,
+  filename = niche_file,
+  overwrite = TRUE
+)
+
+
+# Ensure the output is restricted to mainland Chile
+mainland_map <- terra::project(
+  terra::vect(mainland_sf),
+  terra::crs(niche_dynamics_chile)
+)
+
+niche_chile_mainland <- terra::mask(
+  niche_dynamics_chile,
+  mainland_map
+)
+
+print(terra::freq(niche_chile_mainland))
+
+
+#  Prepare Chile occurrences in the map's CRS
+invaded_points_chile <- terra::vect(
+  invaded_sp,
+  geom = c("lon", "lat"),
+  crs = "EPSG:4326"
+)
+
+invaded_points_chile <- terra::project(
+  invaded_points_chile,
+  terra::crs(niche_chile_mainland)
+)
+
+
+#  Plot and save the map
+
+# Convert the existing one-layer category raster to a categorical raster
+niche_plot <- terra::as.factor(niche_chile_mainland)
+names(niche_plot) <- "niche_code"
+
+# Occurrences as sf, transformed to the map raster's CRS
+chile_sf_wgs <- sf::st_as_sf(
+  invaded_sp,
+  coords = c("lon", "lat"),
+  crs = 4326,
+  remove = FALSE
+)
+
+chile_sf_wgs <- sf::st_transform(
+  chile_sf_wgs,
+  terra::crs(niche_plot)
+)
+
+# Boundary used to make the mainland mask
+mainland_plot_sf <- sf::st_transform(
+  mainland_sf,
+  terra::crs(niche_plot)
+)
+
+p_chile <- ggplot2::ggplot() +
+  tidyterra::geom_spatraster(
+    data = niche_plot,
+    ggplot2::aes(fill = niche_code),
+    maxcell = 1200000
+  ) +
+  ggplot2::geom_sf(
+    data = mainland_plot_sf,
+    fill = NA,
+    colour = "grey95",
+    linewidth = 0.1
+  ) +
+ggplot2::geom_sf(
+  data = chile_sf_wgs,
+  ggplot2::aes(colour = "Chilean occurrences"),
+  shape = 21,
+  size = 0.5,
+  alpha = 0.7,
+  stroke = 0.3,
+  fill = "white") +
+ggplot2::scale_colour_manual(
+  name = NULL,
+  values = c("Chilean occurrences" = "#202020"),
+  guide = ggplot2::guide_legend(
+    override.aes = list(
+      shape = 21,
+      fill = "white",
+      size = 2.5,
+      alpha = 1,
+      stroke = 0.5))) +
+ggplot2::scale_fill_manual(
+  values = c(
+    "0" = "grey85",    # No classified category
+    "1" = "#A6D96A",   # Abandonment
+    "2" = "#1B9E77",   # Unfilling
+    "3" = "#7570B3",   # Stability
+    "4" = "#D95F02",   # Expansion
+    "5" = "#E7298A",   # Pioneering
+    "6" = "grey50"     # Unclassified occupied cell
+  ),
+    breaks = c("0", "1", "2", "3", "4", "5", "6"),
+  labels = c(
+    "No classified category",
+    "Abandonment",
+    "Unfilling",
+    "Stability",
+    "Expansion",
+    "Pioneering",
+    "Unclassified occupied"
+  ),
+  drop = TRUE,
+  na.value = "transparent",
+  name = "Niche dynamics"
+) +
+  ggplot2::coord_sf(expand = FALSE) +
+  ggplot2::labs(
+    title = paste(sp)
+  ) +
+  ggplot2::theme_minimal()
+
+p_chile <- p_chile +
+  ggplot2::coord_sf(expand = FALSE, datum = NA) +
+  ggplot2::theme_void(base_size = 11) +
+  ggplot2::theme(
+    plot.background = ggplot2::element_rect(
+      fill = "white", colour = NA
+    ),
+    panel.background = ggplot2::element_rect(
+      fill = "white", colour = NA
+    ),
+    plot.title = ggplot2::element_text(
+      size = 13, face = "bold", hjust = 0.5
+    ),
+    legend.position = "right"
+  )
+
+print(p_chile)
+
+ggplot2::ggsave(
+  filename = file.path(
+    "niche results_v3",
+    paste0(gsub(" ", "_", sp), "_", label,
+           "_niche_dynamics_mainland_Chile.pdf")
+  ),
+  plot = p_chile,
+  width = 8,
+  height = 9,
+  units = "in"
+)
+```
+
+# combine results
+## Plots
+```{r}
+
+label <- "native_vs_Chile"
+
+sp <- "Myiopsitta monachus" #"Cairina moschata"  #"Passer domesticus" # "Phasianus colchicus" # # #"Myiopsitta monachus" # 
+
+common_species
+common_name <- "Monk parakeet"
+
+safe_sp <- gsub("[^A-Za-z0-9_-]+", "_", sp)
+
+ native_sp <- nativas |>
+    dplyr::filter(scientific_name == sp)
+  
+  invaded_sp <- inv_chile  |>
+    dplyr::filter(scientific_name == sp)
+ 
+  if (nrow(native_sp) < 10 || nrow(invaded_sp) < 10) {
+    cat("❌ Datos insuficientes para:", sp, label, "\n")
+    return(NULL)
+  }
+  
+  
+# ---------------------------------------------------------------
+# Species-specific accessible-area masks
+# ---------------------------------------------------------------
+
+# Native accessible area: BirdLife native range, restricted by
+  # environmental validity and the occupied biome framework
+  
+  native_bg_mask <- make_native_biome_mask(
+    sp = sp,
+    bird_ranges = bird_ranges,
+    ecoregions = ecoregions,
+    valid_env_mask = valid_env_mask,
+    rstack = rstack,
+    biome_field = "BIOME_NUM",
+    method = "conservative"
+  )
+
+# Invaded accessible area depends on the comparison
+
+    
+    intro_year <- introduction_years |>
+      dplyr::filter(scientific_name == sp) |>
+      dplyr::pull(first_introduction_year)
+    
+    if (length(intro_year) != 1 || is.na(intro_year)) {
+      stop(
+        "No unique Chile introduction year found for species: ",
+        sp
+      )
+    }
+    
+    invaded_bg_mask <- make_time_buffer_bg_mask(
+      occ_df = invaded_sp,
+      year_first_introduction = intro_year,
+      chile_bg_mask = chile_bg_mask,
+      rstack = rstack,
+      invasion_speed_km_yr = 4.59,
+      analysis_year = 2024
+    )
+    
+
+  # ---------------------------------------------------------------
+  # 1. Sample the two background environments and extract climates
+  # ---------------------------------------------------------------
+  # Ensure occurrence coordinates are plain numeric matrices
+native_xy <- as.matrix(
+  native_sp |>
+    dplyr::select(lon, lat) |>
+    dplyr::mutate(
+      lon = as.numeric(lon),
+      lat = as.numeric(lat)
+    )
+)
+
+
+
+# Remove rows with missing or invalid coordinates
+native_xy <- native_xy[
+  is.finite(native_xy[, 1]) &
+    is.finite(native_xy[, 2]),
+  ,
+  drop = FALSE
+]
+
+invaded_xy <- as.matrix(
+  invaded_sp |>
+    dplyr::select(lon, lat) |>
+    dplyr::mutate(
+      lon = as.numeric(lon),
+      lat = as.numeric(lat)
+    )
+)
+    
+invaded_xy <- invaded_xy[
+  is.finite(invaded_xy[, 1]) &
+    is.finite(invaded_xy[, 2]),
+  ,
+  drop = FALSE
+]
+
+
+  # sample background environments
+  set.seed(123)
+  
+  
+ bg_native <- dismo::randomPoints(
+  mask = native_bg_mask,
+  n = 10000,
+  p = native_xy,
+  excludep = TRUE,
+  tryf=10
+)
+ 
+bg_inv <- dismo::randomPoints(
+  mask = invaded_bg_mask,
+  n = 10000,
+  p = invaded_xy,
+  excludep = TRUE,
+  tryf=10
+)
+
+nrow(bg_native)
+nrow(bg_inv)
+
+if (nrow(bg_native) < 1000 || nrow(bg_inv) < 1000) {
+  stop(
+    "Too few background points were sampled for: ", sp,
+    " (", label, "). Check the accessible-area mask."
+  )
+}
+  
+ #  env_native <- raster::extract(rstack, bg_native)
+  env_inv <- raster::extract(rstack, bg_inv)
+  
+pres_native <- raster::extract(
+  rstack,
+  native_xy
+)
+
+pres_inv <- raster::extract(
+  rstack,
+  invaded_xy
+)
+  
+  env_native <- as.data.frame(env_native)
+  env_inv <- as.data.frame(env_inv)
+  pres_native <- as.data.frame(pres_native)
+  pres_inv <- as.data.frame(pres_inv)
+  
+  # Remove incomplete climate records before fitting / projecting the PCA
+  env_native <- env_native[complete.cases(env_native), , drop = FALSE]
+  env_inv <- env_inv[complete.cases(env_inv), , drop = FALSE]
+  pres_native <- pres_native[complete.cases(pres_native), , drop = FALSE]
+  pres_inv <- pres_inv[complete.cases(pres_inv), , drop = FALSE]
+  
+  if (nrow(pres_native) < 10 || nrow(pres_inv) < 10) {
+    cat("❌ Datos ambientales insuficientes para:", sp, label, "\n")
+    return(NULL)
+  }
+  
+  # ---------------------------------------------------------------
+  # 2. PCA in environmental space
+  # ---------------------------------------------------------------
+  ambiente <- rbind(env_native, env_inv)
+  
+  pca <- ade4::dudi.pca(
+    ambiente,
+    scannf = FALSE,
+    nf = 2
+  )
+  
+  native_li <- ade4::suprow(pca, pres_native)$li
+  inv_li <- ade4::suprow(pca, pres_inv)$li
+  
+  bg_native_li <- ade4::suprow(pca, env_native)$li
+  bg_inv_li <- ade4::suprow(pca, env_inv)$li
+  
+
+check_scores(pca$li,       "PCA global background")
+check_scores(bg_native_li, "Native background")
+check_scores(native_li,    "Native occurrences")
+check_scores(bg_inv_li, "Nonnative background")
+check_scores(inv_li,    "nonnative occurrences")
+
+## Combine all score sets
+all_scores <- rbind(
+  pca$li,
+  bg_native_li,
+  native_li,
+  bg_inv_li,
+  inv_li
+)
+
+## Shared extent with a small buffer
+shared_extent <- c(
+  min(all_scores$Axis1) - 0.1,
+  max(all_scores$Axis1) + 0.1,
+  min(all_scores$Axis2) - 0.1,
+  max(all_scores$Axis2) + 0.1
+)
+
+
+  # ---------------------------------------------------------------
+  # 3. Build gridded niches and calculate dynamics
+  # ---------------------------------------------------------------
+
+  #m.rufoaxillaris_extent <- c(0, 0, 0, 0.7) 
+  #m.bonorariensis_extent <- c(0, 0.2, 0, 0)
+  #shared_extent <- m.bonorariensis_extent
+# shared_extent # ring-necked pheasant
+
+  grid_native <- ecospat::ecospat.grid.clim.dyn(
+    glob = pca$li,        #represents pooled background environmental scores.
+    glob1 = bg_native_li, #range-specific environmental availability
+    sp = native_li,       #represent occurrence scores
+    #extend.extent = shared_extent,  #x-min, x-max, y-min, y-max; same as for invaded
+    R = 100
+  )
+  
+  grid_inv <- ecospat::ecospat.grid.clim.dyn(
+    glob = pca$li,
+    glob1 = bg_inv_li,
+    sp = inv_li,
+    #extend.extent = shared_extent,
+    R = 100
+  )
+  
+# ---------------------------------------------------------------
+# Geographic niche-dynamics maps: Chile comparison only
+# ---------------------------------------------------------------
+
+  
+out_dir <- "niche results_v3"
+
+sp_file <- gsub(" ", "_", sp)
+
+# Use a temporary file only because make_pca_raster_fast() requires out_file.
+# It will not be kept as a permanent result.
+pca_file <- tempfile(fileext = ".tif")
+
+rebuild_pca_raster <- TRUE
+
+if (rebuild_pca_raster) {
+  env_pca_raster <- make_pca_raster_fast(
+    rstack = rstack,
+    pca = pca,
+    mask_polygon = terra::vect(mainland_sf),
+    out_file = pca_file
+  )
+} else {
+  env_pca_raster <- terra::rast(pca_file)
+}
+
+stopifnot(
+  inherits(env_pca_raster, "SpatRaster"),
+  terra::nlyr(env_pca_raster) == 2
+)
+
+names(env_pca_raster) <- c("Axis1", "Axis2")
+
+
+# Look up each Chile cell's niche category in PCA space
+niche_result <- ecospat::ecospat.niche.dyn.index(
+  grid_native,
+  grid_inv,
+  intersection = 0
+)
+
+niche_categories_pca <- niche_result$dyn
+
+print(terra::freq(niche_categories_pca))
+
+stopifnot(
+  inherits(niche_categories_pca, "SpatRaster"),
+  terra::nlyr(niche_categories_pca) == 1,
+  terra::compareGeom(
+    niche_categories_pca,
+    grid_native$z,
+    stopOnError = FALSE
+  )
+)
+
+lookup_niche_category <- function(model, data) {
+  xy <- as.matrix(data[, c("Axis1", "Axis2"), drop = FALSE])
+  terra::extract(model, xy)[, 1]
+}
+
+# Predict in memory: no filename, no overwrite
+niche_dynamics_chile <- terra::predict(
+  env_pca_raster,
+  model = niche_categories_pca,
+  fun = lookup_niche_category,
+  na.rm = TRUE
+)
+
+
+# Restrict output to mainland Chile
+mainland_map <- terra::project(
+  terra::vect(mainland_sf),
+  terra::crs(niche_dynamics_chile)
+)
+
+niche_chile_mainland <- terra::mask(
+  niche_dynamics_chile,
+  mainland_map
+)
+
+print(terra::freq(niche_chile_mainland))
+
+
+# Prepare Chile occurrences in the map CRS
+invaded_points_chile <- terra::vect(
+  invaded_sp,
+  geom = c("lon", "lat"),
+  crs = "EPSG:4326"
+)
+
+invaded_points_chile <- terra::project(
+  invaded_points_chile,
+  terra::crs(niche_chile_mainland)
+)
+
+
+# Plot (in environment only; no ggsave)
+niche_plot <- terra::as.factor(niche_chile_mainland)
+names(niche_plot) <- "niche_code"
+
+chile_sf_wgs <- sf::st_as_sf(
+  invaded_sp,
+  coords = c("lon", "lat"),
+  crs = 4326,
+  remove = FALSE
+)
+
+chile_sf_wgs <- sf::st_transform(
+  chile_sf_wgs,
+  terra::crs(niche_plot)
+)
+
+mainland_plot_sf <- sf::st_transform(
+  mainland_sf,
+  terra::crs(niche_plot)
+)
+
+p_chile <- ggplot2::ggplot() +
+  tidyterra::geom_spatraster(
+    data = niche_plot,
+    ggplot2::aes(fill = niche_code),
+    maxcell = 1200000
+  ) +
+  ggplot2::geom_sf(
+    data = mainland_plot_sf,
+    fill = NA,
+    colour = "grey95",
+    linewidth = 0.1
+  ) +
+  ggplot2::geom_sf(
+    data = chile_sf_wgs,
+    ggplot2::aes(colour = "Chilean occurrences"),
+    shape = 21,
+    size = 0.5,
+    alpha = 0.7,
+    stroke = 0.3,
+    fill = "white"
+  ) +
+  ggplot2::scale_colour_manual(
+    name = NULL,
+    values = c("Chilean occurrences" = "#202020"),
+    guide = ggplot2::guide_legend(
+      override.aes = list(
+        shape = 21,
+        fill = "white",
+        size = 2.5,
+        alpha = 1,
+        stroke = 0.5
+      )
+    )
+  ) +
+  ggplot2::scale_fill_manual(
+    values = c(
+      "0" = "grey85",
+      "1" = "#A6D96A",
+      "2" = "#1B9E77",
+      "3" = "#7570B3",
+      "4" = "#D95F02",
+      "5" = "#E7298A",
+      "6" = "grey50"
+    ),
+    breaks = c("0", "1", "2", "3", "4", "5", "6"),
+    labels = c(
+      "No classified category",
+      "Abandonment",
+      "Unfilling",
+      "Stability",
+      "Expansion",
+      "Pioneering",
+      "Unclassified occupied"
+    ),
+    drop = TRUE,
+    na.value = "transparent",
+    name = "Niche dynamics"
+  ) +
+  ggplot2::coord_sf(expand = FALSE, datum = NA) +
+  ggplot2::labs(title = paste(common_name)) +
+  ggplot2::theme_void(base_size = 11) +
+  ggplot2::theme(
+    plot.background = ggplot2::element_rect(fill = "white", colour = NA),
+    panel.background = ggplot2::element_rect(fill = "white", colour = NA),
+    plot.title = ggplot2::element_text(size = 13, face = "bold", hjust = 0.5),
+    legend.position = "right"
+  )
+
+p_chile
+```
+
+
+```{r}
+title <- "Niche dynamics in mainland Chile"
+
+#mr_plot <- p_chile # p1
+#cl_plot <- p_chile # p2
+#cc_plot <- p_chile # p3
+#pc_plot <- p_chile # p3
+#pd_plot <- p_chile # p4
+#cm_plot <- p_chile # p5
+#mm_plot <- p_chile # p6
+
+library(ggpubr)
+combined_nicheplot <- ggpubr::ggarrange(cl_plot + 
+                                          cc_plot + 
+                                          pc_plot + 
+                                          pd_plot + 
+                                          cm_plot + 
+                                          mm_plot + 
+                                          mr_plot,
+                                        nrow=1,
+                                        common.legend = TRUE
+                                        )
+
+combined_nicheplot
+
+
+# Extract the shared legend from a plot
+shared_legend <- get_legend(
+  mm_plot + theme(legend.position = "right")
+)
+
+# Remove legends from every panel
+plots_no_legend <- lapply(
+  list(cl_plot, cc_plot, pc_plot, pd_plot, cm_plot, mm_plot, mr_plot),
+  function(p) p + theme(legend.position = "none")
+)
+
+# Arrange plots without legends
+plot_row <- ggarrange(
+  plotlist = plots_no_legend,
+  nrow = 1
+)
+
+# Add one legend at the right
+combined_nicheplot <- ggarrange(
+  plot_row,
+  shared_legend,
+  nrow = 1,
+  widths = c(1, 0.12)
+)
+
+combined_nicheplot
+
+
+
+ggsave("niche results_v3/combined_nicheplot.pdf",
+       combined_nicheplot,
+       width = 180,
+       height = 180,
+  units = "mm",
+  device = cairo_pdf)
+
+
+# library(patchwork)
+# 
+# cl_plot + cc_plot + pc_plot + pd_plot + cm_plot + mm_plot + mr_plot +
+#   plot_layout(ncol = 7, guides="collect") +
+#   plot_annotation(tag_levels = "A")
+# 
+# ggsave("niche results_v3/combined_plots.pdf",   
+#        width = 180,
+#        height = 180,
+#   units = "mm",
+#   device = cairo_pdf)
+
+```
+
+
+from PDF
+```{r}
+library(magick)
+library(patchwork)
+library(pdftools)
+library(ggplot2)
+
+results_dir <- "niche results_v3"
+
+pdf_files <- list.files(
+  results_dir,
+  pattern = "native_vs_Chile_niche_dynamics_mainland_Chile.pdf",
+  full.names = TRUE
+)
+
+pdf_files
+
+## 2. Import each PDF as a high-resolution image
+imgs <- lapply(pdf_files, function(f) {
+  image_read_pdf(f, density = 600)
+})
+
+## 3. Convert each image into a ggplot-compatible object
+plots <- lapply(imgs, image_ggplot)
+
+## 4. Combine into a grid (adjust ncol as needed)
+combined <- wrap_plots(plots, ncol = 7, nrow = 1) +
+  plot_annotation(tag_levels = "A")
+
+## 5. Save combined figure
+ggsave(
+  "niche results_v3/combined_native_vs_Chile_niche_dynamics.pdf",
+  combined,
+  width = 180,
+  height = 180,
+  units = "mm",
+  device = cairo_pdf
+)
+```
+
+### include Chile in South America
+
+```{r}
+# install.packages(c("sf", "rnaturalearth", "rnaturalearthdata", "ggplot2", "patchwork"))
+library(sf)
+library(rnaturalearth)
+library(ggplot2)
+library(patchwork)
+library(ggspatial)
+
+# Get country polygons
+sa <- ne_countries(
+  scale = "medium",
+  returnclass = "sf"
+)
+
+# Limit to South America
+sa <- sa[sa$continent == "South America", ]
+
+# Highlight Chile
+chile <- sa[sa$admin == "Chile", ]
+
+map_sa <- ggplot() +
+  geom_sf(
+    data = sa,
+    fill = "grey85",
+    colour = "grey40",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = chile,
+    fill = "#2166ac",
+    colour = "black",
+    linewidth = 0.3
+  ) +
+  coord_sf(
+    xlim = c(-82, -33),
+    ylim = c(-57, 13),
+    expand = FALSE
+  ) +
+  #  annotation_north_arrow(
+  #   location = "tr",
+  #   which_north = "true",
+  #   style = north_arrow_minimal(
+  #     text_size = 6,
+  #     line_width = 0.3
+  #   ),
+  #   height = unit(7, "mm"),
+  #   width = unit(5, "mm"),
+  #   pad_x = unit(2, "mm"),
+  #   pad_y = unit(2, "mm")
+  # ) +
+  theme_void() +
+  theme(
+    plot.margin = margin(0, 0, 0, 0),
+    legend.position = "none"
+  )
+
+# Save as PDF for insertion into the combined figure
+ggsave(
+  "south_america_chile_inset.pdf",
+  map_sa,
+  width = 25,
+  height = 50,
+  units = "mm",
+  dpi = 600
+)
+```
+
+
+
+```{r}
+library(magick)
+library(ggplotify)
+
+# Convert the PDF map into a ggplot-compatible object
+map_plot <- image_ggplot(
+  image_read_pdf("south_america_chile_inset.pdf", density = 600)
+)
+
+niche_plot <- image_ggplot((
+  image_read_pdf("niche results_v3/figures/combined_nicheplot.pdf", density = 600)
+))
+
+# Example: place the map to the left of the seven niche panels
+combined <- map_plot |
+  wrap_plots(plots, ncol = 3) +
+  plot_annotation(tag_levels = "A")
+```
+
+
+##plot PCA scores
+
+```{r}
+library(magick)
+
+getwd()
+
+plot_dir <- "D:/Analyses IEB/R_niche_SDM/niche results_v3"
+
+files <- list.files(path = "niche results_v3",
+  pattern = "_native_vs_Chile_PCAcorrelation.pdf$",
+  recursive = TRUE,
+  full.names = TRUE
+)
+
+file.exists(files)
+
+desired_order <- c(
+  "Rock_pigeon",
+  "California_quail",
+  "Ring_necked_pheasant",
+  "House_sparrow",
+  "Muscovy_duck",
+  "Monk_parakeet",
+  "Screaming_cowbird"
+)
+
+common_names <- c(
+    "Columba_livia"               = "Rock pigeon",
+      "Callipepla_californica"      = "California quail",
+      "Phasianus_colchicus"         = "Ring-necked pheasant",
+      "Passer_domesticus"           = "House sparrow",
+  "Cairina_moschata"            = "Muscovy duck",
+  "Myiopsitta_monachus"         = "Monk parakeet",
+  "Molothrus_rufoaxillaris"     = "Screaming cowbird"
+)
+
+# Extract scientific name from each filename
+sci_names <- sub(
+  "_native_vs_Chile_PCAcorrelation\\.(pdf)$",
+  "",
+  basename(files)
+)
+
+# Match to common names
+species <- common_names[sci_names]
+
+species <- unname(common_names[sci_names])
+
+
+# Reorder files and species names
+ord <- match(names(common_names), sci_names)
+
+stopifnot(!any(is.na(ord)))
+
+files <- files[ord]
+species <- unname(common_names)
+
+stopifnot(length(species) == length(files))
+stopifnot(!any(is.na(species)))
+
+
+i <- 1
+
+p <- image_ggplot(image_read_pdf(files[i], density = 600)) +
+  labs(subtitle = species[i]) +
+  theme(
+    plot.title = element_text(
+      size = 12,
+      hjust = 0.5,
+      margin = margin(b = 12)
+    ),
+    plot.margin = margin(15, 15, 15, 15)
+  )
+
+p
+
+
+imgs <- lapply(seq_along(files), function(i) {
+  
+  img <- image_read_pdf(files[i], density = 600)
+  
+  
+  # Remove white margins around the PDF plot
+  img <- image_trim(img, fuzz = 5)
+  
+  image_ggplot(img) +
+    labs(title = species[i]) +
+    theme(
+      plot.title = element_text(
+        face = "plain",
+        size = 12,
+        hjust = 0.5,
+        margin = margin(b = 10)
+      ),
+      plot.margin = margin(5, 5, 5, 5)
+    )
+})
+
+# Combine into a 2-column, 4-row grid
+combined <- wrap_plots(imgs, ncol = 3, nrow = 3) 
+  #plot_annotation(tag_levels = "A")
+
+# Save as a high-resolution TIFF
+ggsave(
+  "niche results_v3/Figure_combined_PCAcorrelation.tif",
+  combined,
+  width = 180,
+  height = 240,
+  units = "mm",
+  dpi = 600,
+  compression = "lzw"
+)
+
+
+
+## 5. Save combined figure
+ggsave(
+  "niche results_v3/combined_PCAcorrelation.pdf",
+  combined,
+  width = 180,
+  height = 240,
+  units = "mm",
+  device = cairo_pdf
+)
+
+
+```
+
+## Table
+
+```{r}
+results_dir <- "niche results_v3"
+
+summary_files <- list.files(
+  path = results_dir,
+  pattern = "_summary\\.csv$",
+  full.names = TRUE
+)
+
+if (length(summary_files) == 0L) {
+  stop("No _summary.csv files found in: ", results_dir)
+}
+
+all_summaries <- dplyr::bind_rows(
+  lapply(summary_files, function(file) {
+    x <- read.csv(file, stringsAsFactors = FALSE)
+    x$source_file <- basename(file)
+    x
+  })
+)
+
+all_summaries <- all_summaries |>
+  dplyr::arrange(Species, Comparison)
+
+print(all_summaries)
+
+write.csv(
+  all_summaries,
+  file = file.path(results_dir, "all_species_comparisons.csv"),
+  row.names = FALSE
+)
+```
+```{r}
+results_dir <- "niche results_v3"
+
+summary_files_complete <- list.files(
+  path = results_dir,
+  pattern = "_summary_complete\\.csv$",
+  full.names = TRUE
+)
+
+complete_summaries <- dplyr::bind_rows(
+  lapply(summary_files_complete, function(file) {
+    x <- read.csv(file, stringsAsFactors = FALSE)
+    x$source_file <- basename(file)
+    x
+  })
+)
+
+complete_summaries <- complete_summaries |>
+  dplyr::arrange(Species, Comparison)
+
+print(complete_summaries)
+
+write.csv(
+ complete_summaries,
+  file = file.path(results_dir, "complete_species_comparisons.csv"),
+  row.names = FALSE
+)
+```
+### paper
+ecluding shiny cowbird
+```{r native-chile}
+species_combine <- species_master |> 
+               rename(common_name = species, 
+                      Species = scientific_name) |> 
+               select(-native_countries)
+
+nativeCL_summaries <- complete_summaries |> 
+  filter(Species!="Molothrus bonariensis",
+         Comparison=="native_vs_Chile") |> 
+  left_join(species_combine) |> 
+  select(common_name, Species, SchoenerD, p_D, Expansion, Stability, Unfilling )
+
+write.csv(
+ nativeCL_summaries,
+  file = file.path(results_dir, "Table_niche_results.csv"),
+  row.names = FALSE
+)
+
+
+niche_results <- read.csv("niche results_v3/Table_niche_results.csv")
+
+check <- niche_results |> 
+  mutate(check = Expansion + Stability)
+
+```
+
+```{r native-global}
+
+nativeglobal_summaries <- complete_summaries |> 
+  filter(Species!="Molothrus bonariensis",
+         Comparison=="native_vs_global") |> 
+  left_join(species_combine) |> 
+  select(common_name, Species, SchoenerD, p_D, Expansion, Stability, Unfilling )
+
+write.csv(
+ nativeglobal_summaries,
+  file = file.path(results_dir, "Table_niche_results_global.csv"),
+  row.names = FALSE
+)
+
+
+```
+
+#Summarize results
+##exclude shiny cowbird
+```{r}
+niche_summ1 <- complete_summaries |> 
+  filter(Species!="Molothrus bonariensis") |> 
+  group_by(Comparison) |> 
+  summarise(across(
+      where(is.numeric),
+      list(
+        mean = ~ mean(.x, na.rm = TRUE),
+        sd   = ~ sd(.x, na.rm = TRUE)
+      ),
+      .names = "{.col}_{.fn}"
+    ))
+
+write.csv(
+ niche_summ1,
+  file = file.path(results_dir, "niche_summary_7species.csv"),
+  row.names = FALSE
+)
+```
+
+comparison global vs chile 
+```{r}
+compare <- complete_summaries |> 
+  filter(Species!="Molothrus bonariensis") |> 
+  pivot_wider(id_cols = Species,
+              names_from = "Comparison",
+              names_prefix= "",
+              names_sep = "_",
+              values_from = c(SchoenerD, Expansion, Stability, Unfilling))
+
+unique(complete_summaries$Comparison)
+names(compare)
+
+## 2. Define which columns correspond to Chile vs Global comparisons
+chile_suffix <- "native_vs_Chile"     
+global_suffix <- "native_vs_global"  
+
+metrics <- c("SchoenerD", "Expansion", "Stability", "Unfilling")
+
+## 3. Compute differences: Global − Chile for each metric
+compare_diff <- compare |> 
+  mutate(
+    SchoenerD_diff  = SchoenerD_native_vs_global  - SchoenerD_native_vs_Chile,
+    Expansion_diff  = Expansion_native_vs_global  - Expansion_native_vs_Chile,
+    Stability_diff  = Stability_native_vs_global  - Stability_native_vs_Chile,
+    Unfilling_diff  = Unfilling_native_vs_global  - Unfilling_native_vs_Chile
+  )
+
+## 3. Summarize by metric: direction of change and clearest contrast
+metrics <- c("SchoenerD", "Expansion", "Stability", "Unfilling")
+
+results_by_metric <- lapply(metrics, function(m) {
+  diff_col   <- paste0(m, "_diff")
+  global_col <- paste0(m, "_native_vs_global")
+  chile_col  <- paste0(m, "_native_vs_Chile")
+  
+  tmp <- compare_diff |> 
+    mutate(
+      direction = case_when(
+        !!sym(diff_col) >  0.05 ~ "higher",
+        !!sym(diff_col) < -0.05 ~ "lower",
+        TRUE                    ~ "similar"
+      ),
+      abs_diff = abs(!!sym(diff_col))
+    )
+  
+  n_higher  <- sum(tmp$direction == "higher", na.rm = TRUE)
+  n_lower   <- sum(tmp$direction == "lower", na.rm = TRUE)
+  n_similar <- sum(tmp$direction == "similar", na.rm = TRUE)
+  
+  i_max <- which.max(tmp$abs_diff)
+  species_max <- tmp$Species[i_max]
+  global_val  <- tmp[[global_col]][i_max]
+  chile_val   <- tmp[[chile_col]][i_max]
+  diff_val    <- tmp[[diff_col]][i_max]
+  
+  tibble(
+    metric           = m,
+    n_species        = nrow(tmp),
+    n_higher         = n_higher,
+    n_lower          = n_lower,
+    n_similar        = n_similar,
+    clearest_species = species_max,
+    global_value     = global_val,
+    chile_value      = chile_val,
+    difference       = diff_val
+  )
+}) |> bind_rows()
+
+results_by_metric
+```
+
+
+```{r}
+# Example for Schoener's D
+d <- results_by_metric |> filter(metric == "SchoenerD")
+
+# Pattern (higher/lower/similar)
+pattern <- case_when(
+  d$n_higher > d$n_lower & d$n_higher > d$n_similar ~ "higher",
+  d$n_lower > d$n_higher & d$n_lower > d$n_similar  ~ "lower",
+  TRUE                                              ~ "similar"
+)
+
+# Clearest species and values
+species_clr <- d$clearest_species
+global_clr  <- d$global_value
+chile_clr   <- d$chile_value
+```
+
+For [d$n_species] species, Schoener’s D was [pattern] in the global comparison than in the Chile comparison; [species_clr] showed the clearest contrast ([round(global_clr, 2)] versus [round(chile_clr, 2)]).
+
+## all 8 species
+```{r}
+niche_summ <- complete_summaries |> 
+  group_by(Comparison) |> 
+  summarise(across(
+      where(is.numeric),
+      list(
+        mean = ~ mean(.x, na.rm = TRUE),
+        sd   = ~ sd(.x, na.rm = TRUE)
+      ),
+      .names = "{.col}_{.fn}"
+    ))
+
+write.csv(
+ niche_summ,
+  file = file.path(results_dir, "niche_summary.csv"),
+  row.names = FALSE
+)
+```
+

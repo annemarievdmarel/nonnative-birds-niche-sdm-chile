@@ -1,0 +1,2313 @@
+---
+title: "Data preparation"
+author: "Annemarie"
+date: "2026-06-12"
+output: html_document
+---
+
+
+# ============================================================
+# eBird pipeline using AUK with best filtering practice
+# ============================================================
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+getwd()
+```
+
+Invasive bird species (10 species from LIB)
+excludes non-native species on Rapa Nui and shiny cowbird
+
+```{r}
+nonnative_species_LIB <- c("Cairina moschata", "Paroaria coronata", 
+                            "Molothrus rufoaxillaris", "Passer domesticus", 
+                            "Phasianus colchicus", "Callipepla californica", 
+                            "Myiopsitta monachus", "Psittacara erythrogenys", 
+                            "Psittacara mitratus", "Columba livia")
+
+```
+
+# load libraries
+
+```{r}
+library(auk)
+library(dplyr)
+library(ggplot2)
+library(gridExtra)
+library(lubridate)
+library(readr)
+library(sf)
+library(job)
+#library(flexsdm)
+library(stringr)
+library(tidyr)
+library(hms)
+library(terra)
+library(dismo)
+library(tidyverse)
+library(dggridR)
+```
+
+
+# inputs
+
+```{r}
+species_master <- tibble(
+  common_name = c(
+    "Muscovy Duck", "Red-crested Cardinal", "Shiny Cowbird", "Screaming Cowbird",
+    "House Sparrow", "Ring-necked Pheasant", "California Quail", "Monk Parakeet",
+    "Red-fronted Parrot", "Mitred Parakeet", "Rock Pigeon"
+  ),
+  scientific_name = c(
+    "Cairina moschata", "Paroaria coronata", "Molothrus bonariensis", "Molothrus rufoaxillaris",
+    "Passer domesticus", "Phasianus colchicus", "Callipepla californica", "Myiopsitta monachus",
+    "Psittacara erythrogenys", "Psittacara mitratus", "Columba livia"
+  ),
+  native_countries = list(
+    c("MX","GT","BZ","HN","NI","CR","PA","CO","VE","GY","SR","GF","EC","PE","BO","BR","PY","AR","UY"),
+    c("AR","BO","PY","UY","BR"),
+    c("CO","VE","GY","SR","GF","EC","PE","BR","BO","PY","UY","AR","TT"),
+    c("AR","PY","BO","BR","UY"),
+    c("DZ","EG","LY","MA","TN","AT","BE","BG","CH","CY","CZ","DE","DK","EE","ES","FI","FR","GB","GR","HR","HU","IE","IT","LT","LU","LV","NL","NO","PL","PT","RO","RU","SE","SI","SK","UA","CN","IN","IR","IQ","IL","JP","JO","KZ","KG","LB","MN","NP","OM","PK","SA","SY","TJ","TM","TR","UZ","YE"),
+    c("CN","RU","KP","KR","MN","VN","LA","MM","KG","KZ","UZ","TJ","TM","GE","AM","AZ","TR","IR"),
+    c("MX","US"),
+    c("AR","BO","BR","PY","UY"),
+    c("EC","PE"),
+    c("PE","BO","AR"),
+    c("GB","IE","FR","ES","PT","IT","GR","MT","TR","LB","SY","IL","PS","JO","EG","MA","DZ","TN","LY","SD","OM","AE","AZ","KZ","TM","UZ","KG","TJ","PK","IN","NP","CN")
+  )
+)
+
+
+
+# environmental rasters
+chelsa_dir      <- "../Data/chelsa world/"
+footprint_file  <- "../Data/Global Human Footprint/hfp2024.tif"
+landcover_file  <- "../Data/landuse/global_landcover_agri_grass_1km.tif"
+
+
+# helper functions
+# function to convert time observation to hours since midnight
+time_to_decimal <- function(x) {
+  x <- lubridate::hms(x, quiet = TRUE)
+  lubridate::hour(x) + lubridate::minute(x) / 60 + lubridate::second(x) / 3600
+}
+
+# Keep at most one checklist per species x year x week x grid cell x detection status
+subsample_checklists <- function(df, cell_deg = 0.027) {
+  df %>%
+    mutate(
+      week = isoweek(observation_date), #reduces temporal resolution.
+      year = year(observation_date),
+      det_status = if_else(species_observed == 1, "det", "nondet"), #Splitting detections and non-detections helps with class imbalance
+      grid_id = grid_id_approx(longitude, latitude, cell_deg = cell_deg) #reduces spatial resolution.
+    ) %>%
+    group_by(common_name, year, week, grid_id, det_status) %>%
+    slice_sample(n = 1) %>% #keep only one record in each space-time-stratum-detection group
+    ungroup()
+}
+
+# # generate hexagonal grid with ~ 5 km between cells
+dggs <- dgconstruct(spacing = 5)
+#> Resolution: 13, Area (km^2): 31.9926151554038, Spacing (km): 5.58632116604266, CLS (km): 6.38233997895802
+dggs10 <- dgconstruct(spacing = 10) #-> 10km between for house sparrow (too many points)
+
+
+# keep selected columns (there are 53)
+cols_keep <- c("global unique identifier",
+               "common name",
+               "scientific name",
+               "latitude",
+               "longitude",
+               "exotic code",
+               "observation count",
+               "country",
+               "country code",
+               "observer id",
+               "sampling event identifier",
+               "effort distance km",
+               "number observers",
+               "all species reported",
+               "group identifier",
+               "protocol name",
+               "duration_minutes"
+               )
+
+# set paths and directories
+auk_set_ebd_path("../Data/eBird/")
+
+raw_dir   <- "../Data/eBird"
+out_dir   <- "records24"
+sed_dir   <- "../Data/eBird/full"
+
+# import sampling file
+sampling_path  <- file.path(sed_dir,  "ebd_sampling_relMay-2026.txt.gz")
+file.exists(sampling_path)
+#f_sed<- read_sampling(sampling_path )
+#Sys.setenv("VROOM_TEMP_PATH" = "../Data/eBird")
+
+
+```
+
+
+# set up X species
+ common_name = c(
+    "Muscovy Duck", "Red-crested Cardinal", "Shiny Cowbird", "Screaming Cowbird",
+    "House Sparrow", "Ring-necked Pheasant", "California Quail", "Monk Parakeet",
+    "Red-fronted Parrot", "Mitred Parakeet", "Rock Pigeon"
+  )
+
+## Muscovy duck
+done
+```{r}
+species <- "Muscovy duck"
+species_code <- "musduc"
+#native_countries <- 	c("PE", "BO", "AR")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_musduc_201004_202604_smp_relMay-2026.txt")
+
+musduc <- species_master %>% 
+  filter(common_name=="Muscovy duck")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+## Ring-necked Pheasant
+done
+```{r}
+species <- "Ring-necked Pheasant"
+species_code <- "rinphe"
+#native_countries <- 	c("PE", "BO", "AR")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_rinphe1_201004_202604_smp_relMay-2026.txt")
+
+rinphe <- species_master %>% 
+  filter(common_name=="Ring-necked Pheasant")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+  
+ 
+## Screaming Cowbird
+done-> no invaded range... (screaming cowbird); filter on country instead (done) 
+screaming/shiny cowbird -> not done
+```{r}
+species <- "Screaming Cowbird"
+species_code <- "scrcow"
+native_countries <- 	c("AR","PY","BO","BR","UY")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_scrcow1_201004_202604_smp_relMay-2026.txt")
+#ebd_path      <- file.path(raw_dir, species_code, "ebd_y00828_201604_202604_smp_relMay-2026.txt")
+
+scrcow <- species_master %>% 
+  filter(common_name=="Screaming Cowbird")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+ 
+## Shiny Cowbird
+done, no invasive occurrences selecting on exotic code, so on country instead -> worked and done
+```{r}
+species <- "Shiny Cowbird"
+species_code <- "shicow"
+native_countries <- c("CO","VE","GY","SR","GF","EC","PE","BR","BO","PY","UY","AR","TT")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_shicow_201604_202604_smp_relMay-2026.txt")
+#ebd_scicow <- read_tsv(ebd_path, n_max = 5)
+
+shicow <- species_master %>% 
+  filter(common_name=="Shiny Cowbird")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+ 
+
+## California quail
+done
+```{r}
+species <- "California quail"
+species_code <- "calqua"
+
+calqua <- species_master %>% 
+  filter(common_name=="California Quail")
+
+native_countries <- c("MX", "US")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_calqua_201004_202604_smp_relMay-2026.txt")
+
+ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+## Monk parakeet
+done
+```{r}
+species <- "Monk parakeet"
+species_code <- "monpar"
+
+monpar <- species_master %>% 
+  filter(common_name=="Monk parakeet")
+
+#native_countries <- 	c("AR", "BO", "BR", "PY", "UY")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_monpar_201004_202604_smp_relMay-2026.txt")
+
+ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+
+
+## House Sparrow
+```{r}
+species <- "House Sparrow"
+species_code <- "houspa"
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_houspa_201004_202604_smp_relMay-2026.txt")
+
+houspa <- species_master %>% 
+  filter(common_name=="House Sparrow")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+
+## Rock pigeon
+
+done (both invasive and native range)
+```{r}
+species <- "Rock pigeon"
+species_code <- "rocpig"
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_rocpig_201604_202604_smp_relMay-2026.txt")
+
+rocpig <- species_master %>% 
+  filter(common_name=="Rock pigeon")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+
+
+
+
+#don't include
+
+## Red-masked Parakeet
+done
+```{r}
+species <- "Red-masked Parakeet"
+species_code <- "rempar"
+#native_countries <- 	c("EC", "PE")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_rempar_201004_202604_smp_relMay-2026.txt")
+
+rempar <- species_master %>%
+ filter(common_name=="Red-fronted parakeet")
+
+ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+## Mitred parakeet
+done
+```{r}
+species <- "Mitred parakeet"
+species_code <- "mitpar"
+#native_countries <- 	c("PE", "BO", "AR")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_mitpar_201004_202604_smp_relMay-2026.txt")
+
+mitpar <- species_master %>% 
+  filter(common_name=="Mitred parakeet")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+## Red-crested Cardinal
+done
+```{r}
+species <- "Red-crested Cardinal"
+species_code <- "reccar"
+#native_countries <- 	c("PE", "BO", "AR")
+
+ebd_path      <- file.path(raw_dir, species_code, "ebd_reccar_201004_202604_smp_relMay-2026.txt")
+
+scrcow <- species_master %>% 
+  filter(common_name=="Red-crested Cardinal")
+
+ ebd_out      <- file.path(out_dir, paste0(species, "_occs_global.txt"))
+ sampling_out <- file.path(out_dir, paste0(species, "_occs_global_sampling.txt"))
+# 
+# file.exists(ebd_out)
+# file.exists(sampling_out)
+```
+
+# Data preparation by species at once
+
+run for all species, except rock pigeon and house sparrow (files too big), and california quail (reduce occurrences)
+```{r}
+#ebd_top <- read_tsv(ebd_path, n_max = 5)
+
+ebd_clean <- auk_ebd(file = ebd_path, file_sampling = sampling_path) %>%
+  auk_species(species = species) %>%
+  auk_date(date = c("2023-01-01", "2025-12-31")) %>%        # hfp from 2024
+  auk_protocol(protocol = c("Traveling", "Stationary")) %>%  
+  auk_distance(distance = c(0, 5)) %>%
+  auk_duration(duration = c(0, 60)) %>%
+  auk_complete() %>% 
+  #auk_select(select = cols_keep) %>% 
+  auk_filter(file = ebd_out, 
+             file_sampling = sampling_out, 
+             #keep=cols_keep,
+             overwrite = TRUE) %>% 
+  
+  #zero-filled presence-absence dataset with duplicate group checklists removed and all observations at the species level
+  #auk_zerofill(collapse = TRUE) %>%  
+  
+  # make it a dataframe
+  read_ebd() %>%  
+  
+  # create additional columns to aid in filtering/subsampling
+ mutate(
+    observation_count = if_else(observation_count == "X", NA_character_, observation_count),
+    observation_count = as.integer(observation_count),
+    effort_distance_km = if_else(protocol_name == "Stationary", 0, effort_distance_km),
+    effort_hours = duration_minutes / 60,
+    effort_speed_kmph = if_else(effort_hours > 0, effort_distance_km / effort_hours, NA_real_),
+    hours_of_day = time_to_decimal(time_observations_started),
+    year = year(observation_date),
+    week = week(observation_date),
+    month = month(observation_date),
+    day_of_year = yday(observation_date),
+    type = if_else(runif(n()) <= 0.8, "train", "test"),
+    hemisphere = if_else(latitude < 0, "south", "north"),
+    #det_status = if_else(species_observed == 1, "det", "nondet"),
+    cell = dgGEO_to_SEQNUM(dggs10, longitude, latitude)$seqnum  # cell size 5 for species with fewer occurrences, cell size 10 for the rest
+    ) %>%
+  
+  # additional filtering
+  filter(
+    duration_minutes <= 60 ,
+    effort_distance_km <= 5,
+    number_observers <= 5, # or perhaps 5
+    is.na(effort_speed_kmph) | effort_speed_kmph <= 10
+  ) %>%
+  
+  # add range status
+  mutate(
+       # filtering it on country is too coarse, e.g., calqua native in Ca but invasive in rest of USA, but it works for shiny and screaming cowbird
+    # status = case_when(
+    #   country_code == "CL" ~ "invaded_chile",
+    #   country_code %in% native_countries ~ "native",
+    #   TRUE ~ "invaded_global"
+    # ))%>%
+    status = case_when(
+      is.na(exotic_code) | exotic_code == "" ~ "native", #exotic_code == "" ~ "native",
+      country_code == "CL" ~ "invaded_chile",
+      exotic_code %in% c("N", "P") ~ "invaded_global",
+      TRUE ~ NA_character_
+    ))%>%
+   
+   filter(!is.na(status)) %>% 
+  ungroup() %>%
+  
+  # address sampling bias
+  #group_by( year, month, cell) %>% # normally week, but for rock pigeon and house sparrow month
+  group_by( year, week, cell) %>% 
+  slice_sample(n = 1) %>%
+  ungroup()  %>% 
+  
+  # select only necessary columns
+  dplyr::select(checklist_id, type, scientific_name, common_name,  
+                #species_observed, # presence/absence
+                latitude, longitude,
+                exotic_code, status, country_code, hemisphere,cell,
+                observation_count,  
+                observation_date, year, week, month, day_of_year, hours_of_day, 
+                effort_hours, effort_distance_km, effort_speed_kmph,
+                number_observers)
+
+
+
+write.csv(
+  ebd_clean,
+  file = file.path(out_dir, paste0(species, "_occs_global.csv")),
+  row.names = FALSE
+)
+
+
+status_count <- ebd_clean %>% 
+  group_by(common_name, scientific_name, status) %>% 
+  tally()
+
+# 
+# all_countXstatus <- bind_rows(all_countXstatus, status_count)
+# write.csv(all_countXstatus, "countXstatus.csv")
+
+```
+
+3 years (2023-2025): muscovy duck, screaming cowbird, ring-necked pheasant
+
+one record each year, week, cell:
+cell size 5km: screaming cowbird, muscovy duck, ring-necked pheasant
+cell size 10km: monk parakeet, california quail, shiny cowbird, house sparrow, rock pigeon
+
+month instead of week, cell: house sparrow and rock pigeon
+(changed year to 2024 for monk parakeet, california quail, shiny cowbird, house sparrow, rock pigeon & change cell to 20km for house sparrow and rock pigeon in Niche modelling script, so I didn't have to import all the data again)
+
+
+
+# Step by step 
+california quail and monk parakeet: We down sampled each species dataset by retaining one record every year, each week and at each hexagon cell based on a hexagonal grid with ~ 5 km between cells. For species with over 100.000 native occurrences, we restricted checklists to counts less than 1 hour in duration and 5 km in length, and with 5 or fewer observers. 
+
+house sparrow and rock pigeon: For species with more than 1 million occurrences, we used a stricter down sampling regime selecting one cell based on a hexagonal grid with 10km between cells and retained one record every year and month, filtered observations to ones less than 1 hour in duration, 5 km in length, and only selected observations from 2016, 2020, and 2025, instead from April 2016 to April 2026 continuously
+
+## filter
+```{r}
+# function to filter eBird variables
+global_filter <- auk_ebd(file = ebd_path, file_sampling = sampling_path) %>% #, file_sampling = sampling_path (didn't get the sampling file)
+  auk_species(species = species) %>%
+  #auk_date(date = c("2016-04-01", "2026-04-01")) %>% 
+  
+  # for house sparrow and rock pigeon
+  #auk_year(year=c(2016,2020,2025)) %>% 
+  #auk_date(date = c("*-04-01", "*-03-31")) %>% 
+  # for all others
+  auk_date(date = c("2016-04-01", "2026-04-01")) %>% 
+  
+  auk_protocol(protocol = c("Traveling", "Stationary")) %>% 
+  auk_distance(distance = c(0, 5)) %>% # only keep checklists that are less than 10 km long
+  auk_duration(duration = c(0, 60)) %>%  #only keep checklists that are less than 6 hours (360min) long
+  auk_complete()
+
+
+# run filter
+ebd_filter <- auk_filter(global_filter, 
+                        file = ebd_out, 
+                        file_sampling = sampling_out, 
+                        #keep=cols_keep,
+                        overwrite = TRUE)
+```
+
+
+## zerofill
+
+Doesn't work with the entire checklist file. I will get background data at later step. 
+
+```{r}
+# ebd_zf <- auk_zerofill(ebd_out, sampling_events = sampling_out)
+# ebd_zf <- auk_zerofill(ebd_filter, collapse = TRUE)
+# 
+# readLines(ebd_out, n = 2)
+# readLines(sampling_out, n = 2)
+# global_filter$file_sampling
+# readLines(sampling_out, n = 2)
+```
+
+## read in EBD as dataframe
+
+```{r}
+ebd <- ebd_filter %>%  # ebd_zf %>% 
+  read_ebd()
+```
+
+
+## clean dataset
+additional filters
+
+addressing spatial bias, temporal bias, and class imbalance
+Spatial and temporal bias refers to the tendency of eBird checklists to be distributed non-randomly in space and time, while class imbalance refers to fact that there will be many more non-detections than detections for most species.
+```{r}
+
+ebd_clean <- ebd %>%
+  mutate(
+    observation_count = if_else(observation_count == "X", NA_character_, observation_count),
+    observation_count = as.integer(observation_count),
+    effort_distance_km = if_else(protocol_name == "Stationary", 0, effort_distance_km),
+    effort_hours = duration_minutes / 60,
+    effort_speed_kmph = if_else(effort_hours > 0, effort_distance_km / effort_hours, NA_real_),
+    hours_of_day = time_to_decimal(time_observations_started),
+    year = year(observation_date),
+    week = week(observation_date),
+    month = month(observation_date),
+    day_of_year = yday(observation_date),
+    type = if_else(runif(n()) <= 0.8, "train", "test"),
+    hemisphere = if_else(latitude < 0, "south", "north"),
+    #det_status = if_else(species_observed == 1, "det", "nondet"),
+    cell = dgGEO_to_SEQNUM(dggs10, longitude, latitude)$seqnum  # 10 km in between hexagon cells instead of 5km
+  ) %>%
+  filter(
+    duration_minutes <= 60, # instead of 60*6
+    effort_distance_km <= 5, # instead of 10
+    number_observers <= 5, # or perhaps 5
+    is.na(effort_speed_kmph) | effort_speed_kmph <= 10
+  ) %>%
+  
+  # add range status
+  #left_join(dplyr::select(species_master, common_name, native_countries), by = "common_name") %>%
+  #rowwise() %>%
+  mutate(
+    # filtering it on country is too coarse, e.g., calqua native in Ca but invasive in rest of USA, but it works for shiny and screaming cowbird
+    # status = case_when(
+    #   country_code == "CL" ~ "invaded_chile",
+    #   country_code %in% native_countries ~ "native",
+    #   TRUE ~ "invaded_global"
+    # ),
+    status = case_when(
+       is.na(exotic_code) | exotic_code == "" ~ "native", #exotic_code == "" ~ "native",
+       country_code == "CL" ~ "invaded_chile",
+       exotic_code %in% c("N", "P") ~ "invaded_global",
+       TRUE ~ NA_character_
+     )
+  ) %>%
+   filter(!is.na(status)) %>% 
+  ungroup() %>%
+  
+  # address sampling bias
+  group_by( year, month, cell) %>% # for house sparrow and rock pigeon, california quail and monk parakeet
+  #group_by( year, week, cell) %>%
+  slice_sample(n = 1) %>%
+  ungroup()
+
+
+```
+
+## select
+```{r}
+
+unique(levels(ebd_clean$exotic_code))
+
+ebd_select <- ebd_clean %>% 
+  dplyr::select(checklist_id, type, scientific_name, common_name,  
+                #species_observed, # presence/absence
+                latitude, longitude,
+                exotic_code, status, country_code, hemisphere,
+                observation_count,  
+                observation_date, year, week, month, day_of_year, hours_of_day, 
+                effort_hours, effort_distance_km, effort_speed_kmph,
+                number_observers)
+```
+
+
+## subsetting
+
+
+```{r by exotic code}
+occs_nat <- ebd_filter %>% 
+  auk_exotic(exotic_code != c("N", "P", "E"))
+
+occs_inv_global <- ebd_filter %>% 
+  auk_exotic(exotic_code = c("N", "P"))
+
+occs_inv_cl <- ebd_filter %>% 
+  auk_county("Chile") %>% 
+  auk_exotic(exotic_code = c("N", "P"))
+
+```
+
+
+
+
+
+# save files
+
+```{r}
+write.csv(
+  ebd_select,
+  file = file.path(out_dir, paste0(species, "_occs_global.csv")),
+  row.names = FALSE
+)
+
+# native_occ <- ebd_select %>% filter(status == "native")
+# inv_occ <- ebd_select %>% filter(status == "invaded_global")
+# chile_occ  <- ebd_select %>% filter(status == "invaded_chile")
+```
+
+
+# Checks
+Chile not present in invaded global
+```{r}
+status_count <- ebd_clean %>% 
+  group_by(common_name, scientific_name, status) %>% 
+  tally()
+
+#all_countXstatus<- read.csv( "countXstatus.csv")
+
+all_countXstatus <- bind_rows(all_countXstatus, status_count)
+
+# all_countXstatus <- all_countXstatus %>% 
+#   filter(n!=28961)
+# all_countXstatus <- all_countXstatus %>% 
+#   filter(n!=242987)
+
+# all_countXstatus <- all_countXstatus %>% 
+#       filter(common_name!="Rock Pigeon") 
+
+
+write.csv(all_countXstatus, "countXstatus.csv")
+
+```
+
+Exotic codes (https://docs.google.com/document/d/1VHA1bpLI5zOk89WtbytUMfJME567SGRJUrHxmSr7Or8/edit?usp=sharing)
+N (Naturalized): Exotic population is self-sustaining, breeding in the wild, persisting for many years, and not maintained through ongoing releases (including vagrants from naturalized populations). These count in official eBird totals and, where applicable, have been accepted by regional bird records committee(s).
+
+P (Provisional): Either: 1) member of exotic population that is breeding in the wild, self-propagating, and has persisted for multiple years, but not yet Naturalized; 2) rarity of uncertain provenance, with natural vagrancy or captive provenance both considered plausible. When applicable, eBird generally defers to bird records committees for records formally considered to be of “uncertain provenance”. Provisional species count in official eBird totals.
+
+X (Escapee): Exotic species known or suspected to be escaped or released, including those that have bred but don’t yet fulfill the criteria for Provisional. Escapee exotics do not count in official eBird totals.
+
+```{r}
+
+# range_count <- ebd_clean %>% 
+#   group_by(common_name, scientific_name, range_status) %>% 
+#   tally()
+
+
+check<- ebd_clean %>% 
+  filter(status=="invaded_global") %>% 
+  dplyr::select(exotic_code,country_code)
+  dplyr::select(exotic_code, country, country_code, state)
+
+check<- ebd_clean %>% 
+  filter(status=="native") %>% 
+  dplyr::select(exotic_code,country_code)
+  dplyr::select(exotic_code, country, country_code, state)
+
+check<- ebd_clean %>% 
+  filter(status=="invaded_chile") %>% 
+  dplyr::select(exotic_code,country_code)
+  dplyr::select(exotic_code, country, country_code, state)
+
+# detections <- ebd_clean  %>% filter(species_observed == 1)
+# nondetections <- ebd_clean  %>% filter(species_observed == 0)
+
+
+```
+
+plots
+```{r}
+ggplot(ebd_clean) +
+  aes(x = effort_hours) +
+  geom_histogram(binwidth = 0.5, 
+                 aes(y = after_stat(count / sum(count)))) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent()) +
+  labs(x = "Duration [hours]",
+       y = "% of eBird checklists",
+       title = "Distribution of eBird checklist duration")
+
+ggplot(ebd_clean) + #zf_filtered
+  aes(x = effort_distance_km) +
+  geom_histogram(binwidth = 0.5, 
+                 aes(y = after_stat(count / sum(count)))) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent()) +
+  labs(x = "Distance (km)",
+       y = "% of eBird checklists",
+       title = "Distribution of eBird checklist distance")
+
+ggplot(ebd_clean) + #zf_filtered
+  aes(x = effort_speed_kmph) +
+  geom_histogram(binwidth = 0.5, 
+                 aes(y = after_stat(count / sum(count)))) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent()) +
+  labs(x = "effort speed",
+       y = "% of eBird checklists",
+       title = "Distribution of eBird checklist distance")
+
+ggplot(ebd_clean) + 
+  aes(x = observation_date) +
+  geom_histogram(binwidth = 1, 
+                 aes(y = after_stat(count / sum(count)))) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent()) +
+  labs(x = "Observation date",
+       y = "% of eBird checklists",
+       title = "Distribution of observation date on eBird checklists")
+
+ggplot(ebd_clean) + 
+  aes(x = month) +
+  geom_histogram(binwidth = 1, 
+                 aes(y = after_stat(count / sum(count)))) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent()) +
+  labs(x = "Observation month",
+       y = "% of eBird checklists",
+       title = "Distribution of observation date on eBird checklists")
+
+ggplot(ebd_clean) + 
+  aes(x = number_observers) +
+  geom_histogram(binwidth = 1, 
+                 aes(y = after_stat(count / sum(count)))) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::label_percent()) +
+  labs(x = "Number of observers",
+       y = "% of eBird checklists",
+       title = "Distribution of observers on eBird checklists")
+# perhaps number of observers filter <5
+```
+
+#Last filter
+
+```{r}
+library(dplyr)
+library(readr)
+library(purrr)
+
+# folder containing the csv files
+in_dir <- "records"
+
+
+# list files
+files <- list.files(
+  path = in_dir,
+  pattern = "_occs_global.csv$",
+  full.names = TRUE
+)
+
+# read and combine
+all_occs <- map_dfr(files, function(f) {
+  read_csv(f, show_col_types = FALSE) %>%
+    mutate(
+      species_file = basename(f),
+      species = sub("_occs_global\\.csv$", "", basename(f))
+    )
+})
+
+glimpse(all_occs)
+
+unique(all_occs$species)
+
+```
+
+## helpers
+grid cell
+```{r}
+dggs <- dgconstruct(spacing = 5)    # generate hexagonal grid with ~ 5 km between cells
+dggs10 <- dgconstruct(spacing = 10) #-> 10km between for house sparrow (too many points)
+dggs20 <- dgconstruct(spacing = 20) #-> 10km between for house sparrow (too many points)
+```
+
+clean coordinates
+```{r clean coordinates}
+
+# ---- 3) Normalizar y limpiar coordenadas ----
+norm_fix_coords <- function(df){
+  nms <- tolower(names(df))
+  if (!"lon" %in% nms) {
+    lon_col <- intersect(nms, c("decimallongitude","longitude","long","x", "lng"))
+    if (length(lon_col)>0) df <- dplyr::rename(df, lon = !!names(df)[match(lon_col[1], nms)])
+  }
+  if (!"lat" %in% nms) {
+    lat_col <- intersect(nms, c("decimallatitude","latitude","lat","y"))
+    if (length(lat_col)>0) df <- dplyr::rename(df, lat = !!names(df)[match(lat_col[1], nms)])
+  }
+  # if (!"Name" %in% names(df) && "scientificName" %in% names(df)) {
+  #   df <- dplyr::rename(df, Name = species)  #Name = scientificName;  changed this to species as scientific names can be different
+  # }
+  df |>
+    dplyr::mutate(
+      lon = as.numeric(gsub(",", ".", lon)),
+      lat = as.numeric(gsub(",", ".", lat))
+    ) |>
+    dplyr::filter(!is.na(lon), !is.na(lat)) |>
+    dplyr::filter(lat >= -90 & lat <= 90 & lon >= -180 & lon <= 180)
+}
+
+```
+
+## clean species names
+first word capitalized second small letter
+```{r}
+all_occs <- all_occs %>%
+  mutate(
+    species = case_when(
+      species == "Ring-necked Pheasant" ~ "Ring-necked pheasant",
+      species == "house sparrow"        ~ "House sparrow",
+      species == "Screaming Cowbird"    ~ "Screaming cowbird",
+      species == "Shiny Cowbird"        ~ "Shiny cowbird",
+      TRUE                              ~ species   # keep others as-is
+    )
+  )
+
+species <- unique(all_occs$species)
+species
+```
+
+
+
+##Extra filtering
+filters from R1 data preparation script
+
+###filter 2024, 5km grid X week
+for c("Muscovy duck", "Screaming Cowbird", "Ring-necked Pheasant")
+```{r}
+occs_3sp <- all_occs %>% 
+  filter(species %in% c("Muscovy duck", "Screaming cowbird", "Ring-necked pheasant"))
+
+status_count_3sp <- all_occs %>% 
+  filter(species %in% c("Muscovy duck", "Screaming cowbird", "Ring-necked pheasant")) %>% 
+  group_by(species,scientific_name, status) %>% 
+  tally() 
+
+status_count_table_3sp <-status_count_3sp %>% 
+  pivot_wider(id_cols = 1:2, 
+              names_from = status,
+              values_from = n)
+
+
+
+```
+
+
+### filter 2024 X 20km cell X month
+
+```{r}
+occs <- all_occs %>% 
+  filter(year==2024,
+         !species %in% c("Muscovy duck", "Screaming cowbird", "Ring-necked pheasant")) %>% 
+  mutate(cell = dgGEO_to_SEQNUM(dggs20, longitude, latitude)$seqnum) %>% 
+  group_by( year, month, cell) %>% 
+  slice_sample(n = 1) %>%
+  ungroup() 
+
+status_count <- occs %>% 
+  filter(!common_name %in% escapees) %>% 
+  group_by(species, scientific_name, status) %>% 
+  tally() 
+
+
+status_count_table <-status_count %>% 
+  pivot_wider(id_cols = 1:2, 
+              names_from = status,
+              values_from = n)
+
+status_count_table_all <- bind_rows(status_count_table, status_count_table_3sp)
+
+#write.csv(status_count_table_all, "niche results_v2/status_counts_strictfilter.csv")
+
+
+
+```
+
+
+
+```{r}
+status_count_all <- bind_rows(status_count, status_count_3sp)
+
+status_sum <- status_count_all %>% 
+  group_by(status) %>% 
+  summarise(mean=mean(n), 
+            sd=sd(n),
+            min=min(n),
+            max=max(n),
+            n_species =n_distinct(species))
+
+#write.csv(status_sum, "niche results_v2/status_sum.csv")
+```
+
+
+### remove remote offshore islands & save
+
+
+
+```{r}
+# Prepare coordinates first, but do not sample yet.
+occs_prepared <- dplyr::bind_rows(occs_3sp, occs) |>
+  dplyr::rename(lon = longitude, lat = latitude) |>
+  tidyr::drop_na(lon, lat) |>
+  norm_fix_coords()
+
+remote_candidates <- occs_prepared |>
+  dplyr::filter(
+    status == "invaded_chile",
+    lon <= -77
+  ) |>
+  dplyr::select(
+    scientific_name, lon, lat,
+    dplyr::everything()
+  )
+
+cat("Candidate records to exclude:", nrow(remote_candidates), "\n")
+
+remote_candidates |>
+  dplyr::count(scientific_name)
+
+print(
+  remote_candidates |>
+    dplyr::select(scientific_name, lon, lat),
+  n = 100
+)
+
+
+remote_offshore <- is_chile &
+  is.finite(occs_prepared$lon) &
+  occs_prepared$lon <= -77
+
+keep[remote_offshore] <- FALSE
+
+occs_keep <- occs_prepared[keep, , drop = FALSE] 
+
+status_count <- occs_keep %>% 
+  group_by(common_name, scientific_name, status) %>% 
+  #slice_sample(n = 5000) %>% 
+  tally() 
+
+status_count_table <-status_count %>% 
+  pivot_wider(id_cols = 1:2, 
+              names_from = status,
+              values_from = n)
+
+set.seed(7)
+occs_filt <- occs_keep |>
+  dplyr::group_by(common_name, scientific_name, status) |>
+  dplyr::slice_sample(n = 5000) |>
+  dplyr::ungroup()
+
+unique(occs_filt$status)
+
+status_count <- occs_filt %>% 
+  group_by(common_name, scientific_name, status) %>% 
+  #slice_sample(n = 5000) %>% 
+  tally() 
+
+
+# save files
+write.csv(occs_filt, "data/occurrences_filtered_final.csv" )
+```
+
+
+
+# ============================================================
+# Predictor variables
+# ============================================================
+
+# CHELSA climatic variables
+```{r}
+capas <- list.files("../Data/chelsa world/", pattern = "\\.tif$", full.names = TRUE)
+vars <- c("bio_01", "bio_04", "bio_05", "bio_06", "bio_12", "bio_13", "bio_14", "bio_15")
+capas_sel <- capas[grepl(paste(vars, collapse = "|"), basename(capas), ignore.case = TRUE)]
+
+rstack <- stack(capas_sel)
+names(rstack)
+
+
+```
+
+## Collinearity 
+ subsample first
+```{r}
+set.seed(123)
+samp <- sampleRandom(rstack, size = 10000, na.rm = TRUE)
+samp <- as.data.frame(samp)
+samp <- samp[complete.cases(samp), ]
+```
+
+
+```{r collinearity-vif}
+library(usdm)
+
+# Extract non-NA cell values for VIF analysis
+#df_stack <- as.data.frame(na.omit(values(samp)))
+
+vif_result    <- vifstep(samp, th = 10)
+selected_vars <- vif_result@results$Variables
+cat("Variables retained after VIF:", paste(selected_vars, collapse = ", "), "\n")
+#c("bio_04" "bio_05", "bio_13", "bio_14", "bio_15")
+
+predictors_sel <- subset(rstack, selected_vars)
+rstack_filtered <- rstack[[selected_vars]]
+
+
+writeRaster(rstack_filtered, "data/CHELSA_vars_stack.tif", overwrite = TRUE)
+```
+
+
+```{r Pearson correlation}
+
+cor_mat <- cor(samp, use = "pairwise.complete.obs")
+round(cor_mat, 2)
+write.csv(cor_mat, "outputs/chelsa_cor_matrix.csv")
+
+thresh <- 0.7
+cm <- abs(cor_mat)
+diag(cm) <- 0
+pairs <- which(cm > thresh, arr.ind = TRUE)
+pairs <- pairs[pairs[, 1] < pairs[, 2], , drop = FALSE]
+
+to_drop <- character(0)
+if (nrow(pairs) > 0) {
+  to_drop <- unique(colnames(cm)[pairs[, 2]])
+}
+
+keep_vars <- setdiff(colnames(cm), to_drop)
+
+filter_summary <- data.frame(
+  variable = colnames(cm),
+  keep = colnames(cm) %in% keep_vars,
+  drop = colnames(cm) %in% to_drop
+)
+# write.csv(filter_summary, "outputs/chelsa_variable_filter.csv", row.names = FALSE)
+# 
+# rstack_filtered <- rstack_sel[[keep_vars]]
+# writeRaster(rstack_filtered, "chelsa_filtered_stack.tif", overwrite = TRUE)
+
+cat("Selected layers:", paste(names(rstack_sel), collapse = ", "), "\n")
+cat("Dropped layers:", ifelse(length(to_drop) == 0, "none", paste(to_drop, collapse = ", ")), "\n")
+cat("Kept layers:", paste(keep_vars, collapse = ", "), "\n")
+
+```
+
+## Climatic variables stack
+```{r}
+capas <- list.files("../Data/chelsa world/", pattern = "\\.tif$", full.names = TRUE)
+vars <- c("bio_04", "bio_05", "bio_13", "bio_14", "bio_15")
+capas_sel <- capas[grepl(paste(vars, collapse = "|"), basename(capas), ignore.case = TRUE)]
+
+clim_current <- rast(capas_sel)
+names(clim_current) <- c("bio04", "bio05", "bio13", "bio14", "bio15")
+
+
+clim_predictors <- c("bio04", "bio05", "bio13", "bio14", "bio15")
+
+terra::minmax(clim_current, compute = TRUE)
+terra::writeRaster(
+  clim_current,
+  "../Data/predictors/climate.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+## File metadata
+clim_current
+nlyr(clim_current)
+names(clim_current)
+crs(clim_current)
+ext(clim_current)
+res(clim_current)
+
+## Valid cells per layer
+global(!is.na(clim_current), "sum", na.rm = TRUE)
+
+## Value ranges per layer
+global(clim_current, "min", na.rm = TRUE)
+global(clim_current, "max", na.rm = TRUE)
+
+## Plot every layer
+plot(clim_current, colNA = "lightblue", legend = FALSE)
+
+
+#environment Chile for projection
+clim_chile <- mask(crop(clim_current , chile_v_4326), chile_v_4326)
+
+# check 
+same.crs(clim_current , chile_v_4326)
+
+plot(clim_current[[2]])
+plot(clim_chile[[1]])
+plot(chile_v_4326, add = TRUE, border = "red")
+
+
+terra::writeRaster(
+  clim_chile,
+  "../Data/predictors/climate_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+
+
+```
+
+# Global Human Footprint
+```{r Global Human Footprint}
+ghf <- rast("../Data/Global Human Footprint/hfp2024.tif")
+
+crs(ghf)
+crs(clim_current)
+
+same.crs(ghf, clim_current)
+
+# Align ghf and ndvi to the bioclim grid (same extent + resolution)
+ghf_aligned <- terra::project(
+  ghf,
+  clim_current[[1]],
+  method = "bilinear"
+)
+names(ghf_aligned) <- "ghf"
+
+# Check geometry
+compareGeom(
+  ghf_aligned,
+  clim_current[[1]],
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+plot(ghf_aligned)
+plot(chile_v_4326, add = TRUE, border = "red")
+
+
+# save global
+terra::writeRaster(
+  ghf_aligned,
+  "../Data/predictors/hfp_aligned.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+#crop to chile and save
+ghf_chile <- terra::crop(
+  ghf_aligned,
+  chile_v_4326,
+  mask = TRUE,
+  filename = "../Data/predictors/ghf_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+```
+# MODIS data: NDVI
+AppEEArs
+```{r Chile}
+getwd()
+proj_dir <- file.path("../Data/NDVI/modis_ndvi")
+
+# Load all runs for that ensemble method
+tif_files <- list.files(proj_dir, pattern = "NDVI", full.names = TRUE)
+rast_stack <- rast(tif_files)
+
+# Average across runs
+ndvi_mean <- mean(rast_stack) # All 16-day periods at 250m
+
+# Plot
+plot(ndvi_mean, main = "NDVI")
+
+# Aggregate 250m -> ~1 km (mean; use "sum" for totals)
+ndvi_agg <- aggregate(ndvi_mean, fact=4, fun="mean", na.rm=TRUE)  # 250m *4 =1000m 
+
+# Reproject → crop → resample to bioclim grid → mask
+ndvi_aligned <- if (same.crs(ndvi_agg, clim_current[[1]])) {
+  resample(
+    ndvi_agg,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+} else {
+  project(
+    ndvi_agg,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+}
+
+names(ndvi_aligned) <- "ndvi"
+
+compareGeom(
+  ndvi_aligned,
+  clim_current[[1]],
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+ndvi_chile <- terra::crop(
+  ndvi_aligned,
+  chile_v_4326,
+  mask = TRUE,
+  filename = "../Data/predictors/ndvi_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+```
+
+
+
+
+
+# Landcover
+
+The land cover data are derived from the ESA WorldCover data set (https://esa-worldcover.org/en) that “provides a new baseline global land cover product at 10 m resolution for 2020 based on Sentinel-1 and 2 data”. The geodata package offers the fractional cover at 30-seconds spatial resolution (c. 1 km at the equator). 
+
+ One of "trees", "grassland", "shrubs", "cropland", "built", "bare", "snow", "water", "wetland", "mangroves", "moss"
+
+```{r}
+library(terra)
+library(geodata)
+library(rnaturalearth)
+
+
+# Download landcover
+# lc_grass <- landcover(path="data", var="grassland")
+# lc_crops <- landcover(path="data", var="cropland") #, extent=ext(bioclim), crop=TRUE
+# lc_water <- landcover(path="data", var="water") 
+#lc_built <- landcover(path="data", var="built") 
+
+# load downloaded files
+grass <- rast("../Data/landcover/WorldCover_grassland_30s.tif")  # Your global grassland
+crops <- rast("../Data/landcover/WorldCover_cropland_30s.tif")   # Your cropland
+water <- rast("../Data/landcover/WorldCover_water_30s.tif")
+built <- rast("../Data/landcover/WorldCover_built_30s.tif")
+
+# grassland
+grass_aligned <- if (same.crs(grass, clim_current[[1]])) {
+  resample(
+    grass,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+} else {
+  project(
+    grass,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+}
+
+names(grass_aligned) 
+
+compareGeom(
+  grass_aligned,
+  clim_current[[1]],
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+
+# save global
+terra::writeRaster(
+  grass_aligned,
+  "../Data/predictors/grass_aligned.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+# crop to chile
+grass_chile <- terra::crop(
+  grass_aligned,
+  chile_v_4326,
+  mask = TRUE,
+  filename = "../Data/predictors/grass_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+
+# cropland
+crops_aligned <- if (same.crs(crops, clim_current[[1]])) {
+  resample(
+    crops,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+} else {
+  project(
+    crops,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+}
+
+names(crops_aligned) 
+
+compareGeom(
+  crops_aligned,
+  clim_current[[1]],
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+
+# save global
+terra::writeRaster(
+  crops_aligned,
+  "../Data/predictors/crops_aligned.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+# crop to chile
+crops_chile <- terra::crop(
+  crops_aligned,
+  chile_v_4326,
+  mask = TRUE,
+  filename = "../Data/predictors/crops_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+# water
+water_aligned <- if (same.crs(water, clim_current[[1]])) {
+  resample(
+    water,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+} else {
+  project(
+    water,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+}
+
+names(water_aligned) 
+
+compareGeom(
+  water_aligned,
+  clim_current[[1]],
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+
+# save global
+terra::writeRaster(
+  water_aligned,
+  "../Data/predictors/water_aligned.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+# crop to chile
+
+water_chile <- terra::crop(
+  water_aligned,
+  chile_v_4326,
+  mask = TRUE,
+  filename = "../Data/predictors/water_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+# built
+built_aligned <- if (same.crs(built, clim_current[[1]])) {
+  resample(
+    built,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+} else {
+  project(
+    built,
+    clim_current[[1]],
+    method = "bilinear"
+  )
+}
+
+names(built_aligned) 
+
+compareGeom(
+  built_aligned,
+  clim_current[[1]],
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+
+# save global
+terra::writeRaster(
+  built_aligned,
+  "../Data/predictors/built_aligned.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+# crop to chile
+
+built_chile <- terra::crop(
+  built_aligned,
+  chile_v_4326,
+  mask = TRUE,
+  filename = "../Data/predictors/built_chile.tif",
+  overwrite = TRUE,
+  wopt = list(
+    datatype = "FLT4S",
+    gdal = c("COMPRESS=DEFLATE", "PREDICTOR=2")
+  )
+)
+
+plot(built)
+plot(built_chile)
+```
+
+### distance to water
+
+
+
+
+```{r}
+
+template <- clim_current[[1]]
+
+dir.create(
+  "../Data/predictors/terra_temp",
+  showWarnings = FALSE,
+  recursive = TRUE
+)
+
+terra::terraOptions(
+  tempdir = "../Data/predictors/terra_temp",
+  memfrac = 0.4,
+  progress = 1
+)
+
+
+
+water_pred <- terra::project(
+  water,
+  template,
+  method = "near",
+  filename = "../Data/predictors/terra_temp/water_on_predictor_grid.tif",
+  overwrite = TRUE
+)
+```
+too computatinally heavy
+```{r}
+water_source <- terra::ifel(
+  water_pred == 1,
+  1,
+  NA,
+  filename = "../Data/predictors/terra_temp/water_source.tif",
+  overwrite = TRUE
+)
+
+dist_water_m <- terra::distance(
+  water_source,
+  unit = "km",
+  method = "haversine",
+  filename = "../Data/predictors/terra_temp/dist_water_km.tif",
+  overwrite = TRUE
+)
+
+# Water cells are NA in the output of distance(); make them zero
+dist_water_km <- terra::ifel(
+  water_pred == 1,
+  0,
+  dist_water_m,
+  filename = file.path(
+    output_dir,
+    "dist_water_km_final.tif"
+  ),
+  overwrite = TRUE
+)
+
+names(dist_water_km) <- "dist_water_km"
+```
+
+#Hydrorivers (only South America, global to big)
+DGA Catastro de Lagos for polygon waterbodies. (only lakes)
+
+IDE Chile or BCN Red hidrográfica for river and stream lines. https://datos.gob.cl/dataset/catagoria-geoespacial-aguas-continentales/resource/d50a873c-4bc7-4ba1-9954-67ef2733f1c2 (only north to O'Higgins)
+
+HydroRivers: HydroRIVERS represents a vectorized line network of all global rivers that have a catchment area of at least 10 km² or an average river flow of at least 0.1 m³/sec, or both. HydroRIVERS has been extracted from the gridded HydroSHEDS core layers at 15 arc-second resolution.
+
+```{r}
+list.files(
+  "D:/Analyses IEB/Data/HydroRIVERS_v10_sa_shp",
+  pattern = "\\.shp$",
+  full.names = TRUE
+)
+
+rivers <- terra::vect(
+  "D:/Analyses IEB/Data/HydroRIVERS_v10_sa_shp/HydroRIVERS_v10_sa.shp"
+)
+
+#rivers
+
+template_chile <- clim_chile[[1]]
+
+#Match river geometry to the Chile predictor CRS
+rivers_chile <- terra::project(
+  rivers,
+  terra::crs(template_chile)
+)
+
+# Reduce processing by retaining only rivers around Chile
+rivers_chile <- terra::crop(
+  rivers_chile,
+  template_chile
+)
+
+# Distance from each raster cell to nearest mapped river, in km
+dist_river_km <- terra::distance(
+  template_chile,
+  rivers_chile,
+  unit = "km",
+  filename = "../Data/predictors/dist_river_chile_km.tif",
+  overwrite = TRUE
+)
+
+names(dist_river_km) <- "dist_river_km"
+
+terra::plot(
+  dist_river_km,
+  main = "Distance to HydroRIVERS rivers (km)",
+  axes = FALSE
+)
+
+terra::plot(
+  rivers_chile,
+  add = TRUE,
+  col = "dodgerblue4",
+  lwd = 0.3
+)
+```
+
+
+# checking predictor variables
+cor(
++   pred_vals$ghf,
++   pred_vals$built,
++   use = "complete.obs",
++   method = "spearman"
++ )
+[1] 0.8771739
+
+
+cor(
++   sample_df$cropland,
++   sample_df$grassland,
++   method = "spearman"
++ )
+[1] 0.3166756
+
+cor(
++   sample_df$cropland,
++   sample_df$ghf,
++   method = "spearman"
++ )
+[1] 0.7091968
+
+cor(
++   sample_df$grassland,
++   sample_df$ghf,
++   method = "spearman"
++ )
+[1] 0.2843952
+
+remove crops
+```{r}
+
+names(predictors)
+
+set.seed(42)
+
+#built & ghf
+sample_df <- terra::spatSample(
+  c(ghf, built),
+  size = 100000,
+  method = "random",
+  na.rm = TRUE,
+  as.df = TRUE
+)
+
+cor(
+  sample_df$ghf,
+  sample_df$built,
+  method = "spearman"
+)
+
+#crop & grass
+sample_df <- terra::spatSample(
+  c(crops, grass),
+  size = 100000,
+  method = "random",
+  na.rm = TRUE,
+  as.df = TRUE
+)
+
+cor(
+  sample_df$cropland,
+  sample_df$grassland,
+  method = "spearman"
+)
+
+
+usdm::vifstep(
+  as.data.frame(
+    values(clim_current),
+    values(ghf),
+    values(built)
+  ),
+  th = 10
+)
+
+#crop & ghf
+sample_df <- terra::spatSample(
+  c(crops, ghf),
+  size = 10000,
+  method = "random",
+  na.rm = TRUE,
+  as.df = TRUE
+)
+
+cor(
+  sample_df$cropland,
+  sample_df$ghf,
+  method = "spearman"
+)
+
+# 0.71 
+
+#grass & ghf
+sample_df <- terra::spatSample(
+  c(grass, ghf),
+  size = 10000,
+  method = "random",
+  na.rm = TRUE,
+  as.df = TRUE
+)
+
+cor(
+  sample_df$grassland,
+  sample_df$ghf,
+  method = "spearman"
+)
+
+
+```
+
+
+```{r}
+terra::crs(predictors)
+terra::crs(ghf)
+
+
+terra::ext(predictors)
+terra::ext(ghf)
+
+
+terra::res(predictors)
+terra::res(ghf)
+
+
+terra::compareGeom(
+  predictors[[1]],
+  ghf,
+  crs = TRUE,
+  ext = TRUE,
+  rowcol = TRUE,
+  res = TRUE,
+  stopOnError = FALSE
+)
+
+
+plot(ghf, main = "Aligned NDVI")
+plot(built, main = "built")
+points(
+  biomod_input$lon,
+  biomod_input$lat,
+  col = ifelse(biomod_input$resp == 1, "red", "blue"),
+  pch = 20
+)
+```
+# ============================================================
+# Native range and Invasive range polygons
+# ============================================================
+# GLobal range mask
+
+```{r}
+library(rnaturalearth)
+library(sf)
+library(terra)
+library(dplyr)
+
+## ------------------------------------------------------------
+## 1. Get global country polygons
+## ------------------------------------------------------------
+
+world <- ne_countries(
+  scale = "medium",
+  returnclass = "sf"
+)
+
+## Optional: inspect
+# plot(st_geometry(world))
+
+## ------------------------------------------------------------
+## 2. Optionally exclude Chile from calibration background
+## ------------------------------------------------------------
+
+## For your global non-Chile calibration models:
+world_no_chile <- world |>
+  filter(admin != "Chile")
+
+## ------------------------------------------------------------
+## 3. Rasterise to the predictor grid
+## ------------------------------------------------------------
+
+## predictors[[1]] defines the resolution, extent, and CRS
+## you want for pseudo-absence sampling
+
+global_land_mask <- rasterize(
+  vect(world_no_chile),
+  clim_current[[1]],
+  field = 1
+)
+
+## Ocean / outside-country cells remain NA
+names(global_land_mask) <- "land"
+
+## Ensure it exactly matches the predictor grid
+global_land_mask <- resample(
+  global_land_mask,
+  clim_current[[1]],
+  method = "near"
+)
+
+global_land_mask <- mask(
+  global_land_mask,
+  clim_current[[1]]
+)
+
+#plot
+plot(global_land_mask)
+plot(vect(global_occ), add = TRUE, col = "red", pch = 20)
+
+## ------------------------------------------------------------
+## Save as GeoTIFF
+## ------------------------------------------------------------
+
+mask_dir <- "../Data/masks"
+dir.create(mask_dir, showWarnings = FALSE, recursive = TRUE)
+
+mask_file <- file.path(mask_dir, "global_land_mask_noChile.tif")
+
+writeRaster(
+  global_land_mask,
+  filename = mask_file,
+  overwrite = TRUE,
+  datatype = "INT1U",
+  gdal = c("COMPRESS=DEFLATE")
+)
+```
+
+```{r}
+## Mask including Chile
+global_land_mask_with_chile <- rasterize(
+  vect(world),
+  clim_current[[1]],
+  field = 1
+)
+
+global_land_mask_with_chile <- resample(
+  global_land_mask_with_chile,
+  clim_current[[1]],
+  method = "near"
+)
+
+global_land_mask_with_chile <- mask(
+  global_land_mask_with_chile,
+  clim_current[[1]]
+)
+
+writeRaster(
+  global_land_mask_with_chile,
+  file.path(mask_dir, "global_land_mask_withChile.tif"),
+  overwrite = TRUE,
+  datatype = "INT1U",
+  gdal = c("COMPRESS=DEFLATE")
+)
+```
+
+
+
+# input
+```{r}
+# bioclimatic variables
+env_dir <- "../Data/chelsa world/"
+env_pattern <- "\\.tif$"
+vars <- c("bio_04", "bio_05", "bio_13", "bio_14", "bio_15")
+
+all_files <- list.files(env_dir, pattern = "\\.tif$", full.names = TRUE)
+sel_files <- all_files[grepl(paste(vars, collapse = "|"), basename(all_files), ignore.case = TRUE)]
+
+env <- terra::rast(sel_files)
+names(env) <- c("bio04", "bio05", "bio13", "bio14", "bio15")
+
+# species 
+species <- c("Muscovy duck", 
+             "Shiny cowbird", 
+             "Screaming cowbird",  
+             "Rock Pigeon",
+             "House sparrow", 
+             "Ring-necked pheasant", 
+             "California quail", 
+             "Monk parakeet",
+             "Red-fronted Parrot", "Mitred Parakeet",  "Red-crested cardinal"
+  )
+
+species_master <- tibble(
+  common_name = c(
+    "Muscovy Duck", "Red-crested Cardinal", "Shiny Cowbird", "Screaming Cowbird",
+    "House Sparrow", "Ring-necked Pheasant", "California Quail", "Monk Parakeet",
+    "Red-fronted Parrot", "Mitred Parakeet", "Rock Pigeon"
+  ),
+  scientific_name = c(
+    "Cairina moschata", "Paroaria coronata", "Molothrus bonariensis", "Molothrus rufoaxillaris",
+    "Passer domesticus", "Phasianus colchicus", "Callipepla californica", "Myiopsitta monachus",
+    "Psittacara erythrogenys", "Psittacara mitratus", "Columba livia"
+  ),
+  native_countries = list(
+    c("MX","GT","BZ","HN","NI","CR","PA","CO","VE","GY","SR","GF","EC","PE","BO","BR","PY","AR","UY"),
+    c("AR","BO","PY","UY","BR"),
+    c("CO","VE","GY","SR","GF","EC","PE","BR","BO","PY","UY","AR","TT"),
+    c("AR","PY","BO","BR","UY"),
+    c("DZ","EG","LY","MA","TN","AT","BE","BG","CH","CY","CZ","DE","DK","EE","ES","FI","FR","GB","GR","HR","HU","IE","IT","LT","LU","LV","NL","NO","PL","PT","RO","RU","SE","SI","SK","UA","CN","IN","IR","IQ","IL","JP","JO","KZ","KG","LB","MN","NP","OM","PK","SA","SY","TJ","TM","TR","UZ","YE"),
+    c("CN","RU","KP","KR","MN","VN","LA","MM","KG","KZ","UZ","TJ","TM","GE","AM","AZ","TR","IR"),
+    c("MX","US"),
+    c("AR","BO","BR","PY","UY"),
+    c("EC","PE"),
+    c("PE","BO","AR"),
+    c("GB","IE","FR","ES","PT","IT","GR","MT","TR","LB","SY","IL","PS","JO","EG","MA","DZ","TN","LY","SD","OM","AE","AZ","KZ","TM","UZ","KG","TJ","PK","IN","NP","CN")
+  )
+)
+```
+
+# functions
+
+```{r}
+clean_for_vect <- function(x, drop_unfixable = TRUE) {
+  if (inherits(x, "SpatVector")) x <- sf::st_as_sf(x)
+  if (inherits(x, "Spatial")) x <- sf::st_as_sf(x)
+  if (!inherits(x, "sf")) stop("x must be sf, SpatVector, or Spatial")
+
+  x <- sf::st_zm(x, drop = TRUE, what = "ZM")
+
+  valid1 <- sf::st_is_valid(x)
+  x <- sf::st_make_valid(x)
+
+  # identify tiny rings / degenerate polygons
+  coords <- sf::st_coordinates(x)
+  if (nrow(coords) == 0) return(x[0, ])
+
+  # count coordinates per ring in polygons/multipolygons
+  if ("L2" %in% colnames(coords)) {
+    ring_id <- paste(coords[, "L3"], coords[, "L2"], coords[, "L1"], sep = "_")
+  } else if ("L1" %in% colnames(coords)) {
+    ring_id <- paste(coords[, "L2"], coords[, "L1"], sep = "_")
+  } else {
+    ring_id <- seq_len(nrow(coords))
+  }
+
+  ring_counts <- as.data.frame(table(ring_id), stringsAsFactors = FALSE)
+  bad_rings <- ring_counts$ring_id[ring_counts$Freq < 4]
+
+  if (length(bad_rings) > 0 && drop_unfixable) {
+    idx <- unique(as.integer(sub("_.*$", "", bad_rings)))
+    if (all(!is.na(idx))) x <- x[-idx, ]
+  }
+
+  x
+}
+```
+
+
+# native range masks
+
+sci_name
+
+Origin		
+1	Native	The species is/was native to the area.
+2	Reintroduced	The species is/was reintroduced within its known historical range through either direct or indirect human activity.
+3	Introduced	The species is/was introduced outside of its historical distribution range through either direct or indirect human activity. Does not include species subject to assisted colonisation.
+4	Vagrant	The species is/was recorded once or sporadically, but it is known not to be native to the area.
+5	Origin Uncertain	The species’s provenance in an area is not known (it may be native, reintroduced or introduced)
+6	Assisted Colonisation	Species subject to intentional movement and release outside its native range to reduce the extinction risk of the taxon.
+
+```{r}
+library(terra)
+library(sf)
+library(dplyr)
+
+sp_name <- species_master$scientific_name
+
+# GeoPackage file
+gpkg_file <- "../Data/IUCN_shapefiles/BOTW_2025.gpkg"
+
+# Inspect layers
+sf::st_layers(gpkg_file)
+
+# Read the correct layer
+iucn <- sf::st_read(gpkg_file, layer = "all_species", quiet = TRUE)
+iucn <- sf::st_make_valid(iucn)
+
+# Output directory
+out_dir <- "../R_niche_SDM/native_masks/"
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+for (sp_name in species) {
+  sp <- iucn[iucn$binomial == sp_name, ]
+
+  if (nrow(sp) == 0) {
+    message("No records for: ", sp_name)
+    next
+  }
+
+  sp_vect <- terra::vect(sp)
+
+  if (!terra::same.crs(env, sp_vect)) {
+    sp_vect <- terra::project(sp_vect, terra::crs(env))
+  }
+
+  mask_r <- terra::rasterize(sp_vect, env[[1]], field = 1, background = 0)
+
+  safe_name <- gsub(" ", "_", sp_name)
+  out_file <- file.path(out_dir, paste0(safe_name, "_native_mask.tif"))
+
+  terra::writeRaster(mask_r, out_file, overwrite = TRUE)
+}
+```
+
+
+# Chile mask
+
+```{r}
+chile <- sf::st_read("../R_SDM/shapefiles/mainland_chile.shp")
+chile <- sf::st_make_valid(chile)
+chile_vect <- terra::vect(chile)
+
+if (!terra::same.crs(env, chile_vect)) {
+  chile_vect <- terra::project(chile_vect, terra::crs(env))
+}
+
+chile_mask <- terra::rasterize(chile_vect, env[[1]], field = 1, background = 0)
+terra::writeRaster(chile_mask, "data/chile_mask.tif", overwrite = TRUE)
+
+env_chile <- terra::mask(env, chile_mask, maskvalues = 0)
+```
+
+
+```{r}
+library(rnaturalearth)
+cl <- ne_states(country="Chile", returnclass="sf")
+#araucania <- cl |> filter(name == "La Araucanía")
+cl_vec <- vect(cl)
+```
+
+
+# Global invaded mask
+
+```{r}
+nrow(sp_vect)
+terra::ncell(template)
+terraOptions()
+
+terra::terraOptions(
+  tempdir = "D:/Analyses IEB/R_niche_SDM",
+  memfrac = 0.8
+)
+
+terra::terraOptions()
+```
+
+```{r}
+library(sf)
+library(terra)
+library(dplyr)
+
+# ==========================================================
+# 1. INPUTS
+# ==========================================================
+
+occ_file <- "data/species_occs_filtered.csv"
+env_dir  <- "../Data/chelsa world/"
+
+poly_out_dir <- "data/invasive_polygons/"
+mask_out_dir <- "data/invasive_masks/"
+
+dir.create(poly_out_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(mask_out_dir, recursive = TRUE, showWarnings = FALSE)
+
+terraOptions(
+  tempdir = "D:/Analyses_IEB/R_niche_SDM",   # choose a drive with space
+  memfrac = 0.8
+)
+
+# ==========================================================
+# 2. READ ENVIRONMENTAL TEMPLATE
+# ==========================================================
+
+# env_files <- list.files(env_dir, pattern = "\\.tif$", full.names = TRUE)
+# env <- rast(env_files)
+
+# use first layer as template for rasterization
+template <- env[[1]]
+
+# ==========================================================
+# 3. READ OCCURRENCES
+# ==========================================================
+
+occ <- read.csv(occ_file)
+
+# expected columns: species, lon, lat
+stopifnot(all(c("species", "lon", "lat") %in% names(occ)))
+
+# remove duplicate coordinates within species
+occ <- occ %>%
+  distinct(species, lon, lat, .keep_all = TRUE) %>% 
+  filter(status=="invaded_global")
+
+# convert to sf points
+occ_sf <- st_as_sf(occ, coords = c("lon", "lat"), crs = 4326)
+
+# ==========================================================
+# 4. OPTIONAL: PROJECT TO A METRIC CRS FOR BUFFERING
+# ==========================================================
+# If you want simple convex hulls only, you can skip buffering.
+# If you later want buffers, a projected CRS is better.
+# For now, we keep geometry in lon/lat unless projection to env is needed later.
+
+# ==========================================================
+# 5. BUILD INVASIVE RANGE POLYGONS BY SPECIES
+# ==========================================================
+
+species_list <- unique(occ$species)
+
+for (sp_name in species_list) {
+
+  message("Processing: ", sp_name)
+
+  sp_pts <- occ_sf %>% filter(species == sp_name)
+  
+  # export to shapefile
+  st_write(sp_pts, paste0(safe_name, "_invasive_points.shp"), delete_layer = TRUE)
+
+  # skip species with too few unique points
+  if (nrow(sp_pts) < 3) {
+    message("  Skipping ", sp_name, ": fewer than 3 unique points.")
+    next
+  }
+
+  # make convex hull polygon
+  sp_poly <- sp_pts %>%
+    summarise(geometry = st_union(geometry)) %>%
+    st_convex_hull() %>%
+    st_make_valid()
+
+  # add species name as attribute
+  sp_poly$species <- sp_name
+
+  # save polygon as GPKG
+  safe_name <- gsub(" ", "_", sp_name)
+  poly_file <- file.path(poly_out_dir, paste0(safe_name, "_invasive_range.gpkg"))
+
+  st_write(sp_poly, poly_file, layer = "invasive_range", delete_dsn = TRUE, quiet = TRUE)
+
+  # convert to terra
+x <- sf::st_as_sf(sp_poly)
+x <- sf::st_zm(x, drop = TRUE, what = "ZM")
+x <- sf::st_make_valid(x)
+
+# keep only polygons with non-zero area
+x <- x[as.numeric(sf::st_area(x)) > 0, ]
+
+sp_vect <- terra::vect(as(x, "Spatial"))
+
+plot(template)
+plot(sp_vect, add = TRUE, border = "red")
+
+  # project polygon to env CRS if needed
+  if (!same.crs(template, sp_vect)) {
+    sp_vect <- project(sp_vect, crs(template))
+  }
+
+  # rasterize polygon to invasive mask
+  sp_mask <- rasterize(sp_vect, template, field = 1, background = 0)
+
+  # save mask tif
+  mask_file <- file.path(mask_out_dir, paste0(safe_name, "_invasive_mask.tif"))
+  writeRaster(sp_mask, mask_file, overwrite = TRUE)
+}
+```
+```{r}
+plot(template)
+plot(sp_vect, add = TRUE, border = "red", lwd = 2)
+plot(sp_mask, add = TRUE, alpha = 0.4)
+
+table(values(sp_mask), useNA = "ifany")
+global(sp_mask, "sum", na.rm = TRUE)
+global(is.na(sp_mask), "sum")
+
+m1 <- mask(template, sp_vect, updatevalue = NA)
+plot(m1)
+plot(sp_vect, add = TRUE, border = "blue", lwd = 2)
+
+```
+
+```{r}
+check_mask_fast <- function(mask_r, vec, template) {
+  list(
+    raster_sum = terra::global(mask_r, "sum", na.rm = TRUE)[1,1],
+    raster_min = terra::global(mask_r, "min", na.rm = TRUE)[1,1],
+    raster_max = terra::global(mask_r, "max", na.rm = TRUE)[1,1],
+    vector_area = terra::expanse(vec, unit = "m"),
+    template_res = terra::res(template),
+    template_ext = terra::ext(template)
+  )
+}
+
+chk <- check_mask_fast(sp_mask, sp_vect, template)
+chk
+
+terra::crs(sp_vect)
+terra::crs(template)
+
+nrow(sp_vect);  ext(sp_vect)
+
+terra::is.valid(sp_vect, messages = TRUE)
+terra::topology(sp_vect)
+```
+
+```{r}
+
+# 1. Load your raw CSV occurrence data
+occ <- read.csv(occ_file)
+
+# expected columns: species, lon, lat
+stopifnot(all(c("species", "lon", "lat") %in% names(occ)))
+
+# remove duplicate coordinates within species
+occ <- occ %>%
+  distinct(species, lon, lat, .keep_all = TRUE) %>% 
+  filter(status=="invaded_global")
+
+# 2. Convert the data frame to a spatial sf object
+# Replace "lon" and "lat" with your exact column names. 
+# WGS84 (EPSG:4326) is standard for GPS/GBIF coordinates.
+# convert to sf points
+occ_sf <- st_as_sf(occ, coords = c("lon", "lat"), crs = 4326)
+
+sp_pts <- sp_pts <- occ_sf %>% filter(species == sp_name)
+
+# 3. Export to a shapefile
+st_write(occ_sf, "species_points.shp", delete_layer = TRUE)
+
+
+
+# 1. Load an existing environmental raster layer to use as a template grid
+# This ensures matching resolution, extent, and coordinate reference system (CRS)
+
+template <- env[[1]]
+print(template)
+
+# 2. Convert your sf points to match the exact CRS of the environmental layer
+occ_sf_projected <- st_transform(sp_pts , crs = crs(template))
+
+# 3. Convert points into a SpatVector for the terra package
+occ_vect <- vect(occ_sf_projected)
+
+plot(cropped_template, main = "Occurrence Points Check")
+points(occ_vect, col = "red", cex = 0.8)
+
+cropped_template <- crop(template, ext(occ_vect))
+
+# 4. Rasterize: Create a presence grid (cells with points = 1, empty cells = 0)
+# 'fun = "length"' counts records per cell; we convert any count > 0 to 1
+presence_raster <- rasterize(occ_vect, cropped_template, background = 0)
+presence_raster[presence_raster > 0] <- 1
+presence_raster[is.na(presence_raster)] <- 0 # Optional: fill background with 0
+
+# 5. Export to a GeoTIFF raster file
+writeRaster(presence_raster, "presence_distribution_grid.tif", overwrite = TRUE)
+```
+```{r}
+n_pres <- nrow(global)
+n_pa   <- n_pres * 2
+
+
+occ_proj <- st_transform(global, 6933) # 32719 for CHile
+mask_sf <- st_buffer(occ_proj, 50000)
+mask_v  <- vect(mask_sf)
+pa <- spatSample(mask(predictors[[1]], mask_v), n_pa, method = "random", na.rm = TRUE, as.points = TRUE)
+
+set.seed(777)
+pa <- spatSample(predictors[[1]], n_pa, method="random", as.points=TRUE)
+```
+
